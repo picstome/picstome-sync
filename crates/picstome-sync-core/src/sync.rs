@@ -471,6 +471,7 @@ pub(crate) fn build_rating_plan(photos: &[Photo], files: &[SnapshotFile]) -> Rat
                     identity_key: Some(key),
                     favorited_at: photo.favorited_at.clone(),
                     rating: None,
+                    is_favorite: true,
                     archived: photo.is_archived(),
                 });
             }
@@ -528,6 +529,7 @@ pub fn rating_plan_from_snapshot(
                 identity_key: Some(key),
                 favorited_at: file.favorited_at.clone(),
                 rating: None,
+                is_favorite: true,
                 archived: false,
             });
             continue;

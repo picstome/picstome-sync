@@ -477,6 +477,9 @@ pub struct FavoritePhoto {
     /// Photographer stars, when the manifest includes them.
     #[serde(default)]
     pub rating: Option<u8>,
+    /// Whether Picstome reports the heart. A 5-star photo counts as one.
+    #[serde(default)]
+    pub is_favorite: bool,
     #[serde(default)]
     pub archived: bool,
 }
@@ -704,6 +707,28 @@ impl Manifest {
                 identity_key: photo.identity(),
                 favorited_at: photo.favorited_at.clone(),
                 rating: photo.rating_value(),
+                is_favorite: true,
+                archived: photo.archived_at.is_some(),
+            })
+            .collect()
+    }
+
+    /// Photos for the export list: the client's hearts plus the photographer's
+    /// starred photos. The two signals are independent in Picstome (a 3-star
+    /// photo is not a favourite), but both mean "the photographer picked this
+    /// photo", so filtering by filename in Lightroom/Capture One needs the
+    /// union. A hearted photo with stars appears once.
+    pub fn export_photos(&self) -> Vec<FavoritePhoto> {
+        self.photos
+            .iter()
+            .filter(|photo| photo.has_heart() || photo.rating_value().is_some())
+            .map(|photo| FavoritePhoto {
+                id: photo.id.clone(),
+                filename: photo.filename.clone(),
+                identity_key: photo.identity(),
+                favorited_at: photo.favorited_at.clone(),
+                rating: photo.rating_value(),
+                is_favorite: photo.has_heart(),
                 archived: photo.archived_at.is_some(),
             })
             .collect()
@@ -922,7 +947,7 @@ mod tests {
                     version_number: None,
                     identity_key: None,
                     favorited_at: None,
-                    rating: None,
+                    rating: Some(Some(3)),
                     is_favorite: None,
                     archived_at: None,
                 },
@@ -939,6 +964,19 @@ mod tests {
             Some("2026-01-01T12:00:00Z")
         );
         assert_eq!(favorites[0].rating, Some(5));
+        assert!(favorites[0].is_favorite);
+
+        // The export list is the union: the client's heart plus the stars the
+        // photographer gave. A 3-star photo is not a favourite in Picstome,
+        // but it is still a photo the photographer picked.
+        let export = manifest.export_photos();
+        assert_eq!(export.len(), 2);
+        let starred = export.iter().find(|photo| photo.id == "p2").unwrap();
+        assert_eq!(starred.rating, Some(3));
+        assert!(!starred.is_favorite);
+        let hearted = export.iter().find(|photo| photo.id == "p1").unwrap();
+        assert!(hearted.is_favorite);
+        assert_eq!(hearted.rating, Some(5));
     }
 
     #[test]

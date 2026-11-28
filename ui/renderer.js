@@ -1866,6 +1866,8 @@ function renderFavorites() {
 
     show(els.favoritesModal);
     const total = state.favorites.items.length;
+    const favorites = state.favorites.items.filter((item) => item.isFavorite).length;
+    const starred = state.favorites.items.filter((item) => item.rating != null).length;
     const items = filteredFavoritePhotos();
     const busy = state.favorites.busy;
     const text = busy || total === 0
@@ -1876,7 +1878,11 @@ function renderFavorites() {
         ? s.favoritesListLoading
         : total === 0
           ? s.favoritesListEmpty
-          : fmt(s.favoritesListSubtitle, { n: total });
+          : favorites > 0 && starred > 0
+            ? fmt(s.favoritesListMixed, { total, favorites, stars: starred })
+            : starred > 0
+              ? fmt(s.favoritesListStarsOnly, { n: starred })
+              : fmt(s.favoritesListSubtitle, { n: favorites });
     els.favoritesFilter.disabled = busy || total === 0;
     els.favoritesText.value = text;
     els.btnFavoritesCopy.disabled = busy || !text;

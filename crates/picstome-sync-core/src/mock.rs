@@ -66,6 +66,8 @@ pub struct GalleryRecord {
     pub photoshoot_id: Option<i64>,
     pub expiration_date: Option<String>,
     pub is_public: bool,
+    /// Server-side processing setting: false resizes photos to 2048 px.
+    pub keep_original_size: bool,
 }
 
 #[derive(Debug)]
@@ -176,6 +178,7 @@ pub fn seed_galleries(photo_size: usize) -> HashMap<String, GalleryRecord> {
             photoshoot_id: Some(123),
             expiration_date: Some("2026-12-27".into()),
             is_public: false,
+            keep_original_size: true,
         },
     );
     galleries.insert(
@@ -188,6 +191,7 @@ pub fn seed_galleries(photo_size: usize) -> HashMap<String, GalleryRecord> {
             photoshoot_id: None,
             expiration_date: None,
             is_public: false,
+            keep_original_size: true,
         },
     );
 
@@ -548,6 +552,10 @@ async fn create_gallery(
         Some(Value::String(value)) => Some(value.clone()),
         _ => Some("2026-12-27".to_string()),
     };
+    let keep_original_size = body
+        .get("keep_original_size")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let id = format!("G{}", state.next_id());
     let record = GalleryRecord {
         id: id.clone(),
@@ -557,6 +565,7 @@ async fn create_gallery(
         photoshoot_id,
         expiration_date,
         is_public: false,
+        keep_original_size,
     };
     let summary = gallery_summary(&record, &host_base(&headers));
     state.galleries.write().await.insert(id, record);
@@ -1020,6 +1029,35 @@ async fn dev_remove_gallery(
     }
 }
 
+/// Read-only view of a gallery's stored settings, for end-to-end checks.
+/// The real API does not expose `keep_original_size`, so this is dev-only.
+async fn dev_gallery(
+    State(state): State<Arc<MockState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_authorized(&headers, &state) {
+        return unauthorized();
+    }
+    let gallery_id = params.get("gallery").cloned().unwrap_or_default();
+    let galleries = state.galleries.read().await;
+    let Some(gallery) = galleries.get(&gallery_id) else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            json!({"message": "Unknown gallery", "code": "unknown_gallery"}),
+        );
+    };
+    json_response(
+        StatusCode::OK,
+        json!({
+            "id": gallery.id,
+            "name": gallery.name,
+            "photoshoot_id": gallery.photoshoot_id,
+            "keep_original_size": gallery.keep_original_size,
+        }),
+    )
+}
+
 pub async fn start_mock_server(options: MockServerOptions) -> std::io::Result<MockServer> {
     let state = Arc::new(MockState::new(options.photo_size, options.token.clone()));
 
@@ -1032,6 +1070,7 @@ pub async fn start_mock_server(options: MockServerOptions) -> std::io::Result<Mo
         .route("/api/v1/dev/bump", post(dev_bump))
         .route("/api/v1/dev/remove", post(dev_remove))
         .route("/api/v1/dev/remove-gallery", post(dev_remove_gallery))
+        .route("/api/v1/dev/gallery", get(dev_gallery))
         .route("/api/v1/tokens/exchange", post(exchange))
         .route("/api/v1/tokens/revoke", post(revoke))
         .route("/api/v1/me", get(me))

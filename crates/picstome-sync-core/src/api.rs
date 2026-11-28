@@ -352,7 +352,14 @@ impl ApiClient {
         name: &str,
         photoshoot_id: Option<i64>,
     ) -> CoreResult<GallerySummary> {
-        let mut body = serde_json::json!({ "name": name });
+        let mut body = serde_json::json!({
+            "name": name,
+            // Keep the original files. Without this field the server applies
+            // the photographer's saved "gallery defaults", which the web
+            // remembers from the last gallery they created; if that toggle was
+            // ever off, every photo lands resized to 2048 px.
+            "keep_original_size": true,
+        });
         if let Some(id) = photoshoot_id {
             body["photoshoot_id"] = serde_json::json!(id);
         }

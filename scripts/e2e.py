@@ -364,6 +364,10 @@ def mock_manifest(api_base, gallery="G123"):
     return _mock_request(f"{api_base}/api/v1/manifest?gallery={gallery}")
 
 
+def mock_gallery(api_base, gallery):
+    return _mock_request(f"{api_base}/api/v1/dev/gallery?gallery={gallery}")
+
+
 def mock_remove(api_base, photo_id):
     return _mock_request(f"{api_base}/api/v1/dev/remove", {"gallery_id": "G123", "photo_id": photo_id})
 
@@ -727,10 +731,37 @@ def main():
                 "EDIT_01.jpg"
             ], child_manifest
 
+            # The app-created gallery must keep the originals. The server
+            # would otherwise apply the photographer's saved default, which can
+            # be "resize to 2048 px".
+            settings = mock_gallery(api_base, child_id)
+            assert settings["keep_original_size"] is True, settings
+
             # The command already synced the child; the parent review has no
             # actions left. Discard it and go back to the parent.
             discard_ui(session)
             open_gallery(session, gallery)
+
+            # The export list is hearts plus stars: a 3-star photo without a
+            # heart must be listed too, or the photographer cannot filter it
+            # in Lightroom/Capture One.
+            favorites = js_invoke(
+                session, "get_gallery_favorites", {"galleryId": gallery}
+            )
+            names = {item["filename"] for item in favorites}
+            assert any(
+                item["rating"] and not item["isFavorite"] for item in favorites
+            ), favorites
+            assert any(item["isFavorite"] for item in favorites), favorites
+            assert {"1Z8A4314.jpg", "1Z8A4310.jpg"} <= names, names
+            click(session, "#btnFavoritesList")
+            wait_for(
+                session,
+                "done(!document.getElementById('favoritesModal').classList.contains('hidden')"
+                " && !state.favorites.busy && state.favorites.items.length > 0);",
+            )
+            screenshot(session, "favorites-export.png")
+            click(session, "#btnFavoritesClose")
 
             # The RAW badge is the per-gallery setting: it says what is
             # uploaded for RAW files and opens the dialog to change it.

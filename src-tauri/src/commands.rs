@@ -843,7 +843,7 @@ pub async fn get_gallery_favorites(
         return Err(invalid_gallery());
     };
     let manifest = state.api().await.manifest(&id).await?;
-    Ok(manifest.favorite_photos())
+    Ok(manifest.export_photos())
 }
 
 /// Write the Picstome ratings of a gallery into its local files, limited to

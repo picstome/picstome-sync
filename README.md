@@ -56,8 +56,11 @@ A `picstome://sync` link from the web opens the review, never applies it.
 - Syncs the photographer's Picstome star rating (1–5) to the local files with
   exiftool, always after asking first. Photos with a heart but no rating open a
   single prompt: the stars chosen there apply to all of them.
-- Writes manual 1–5 star ratings to local files with exiftool and exports
-  favorite lists for Lightroom, Capture One, Finder/Explorer, or plain text.
+- Writes manual 1–5 star ratings to local files with exiftool and exports the
+  list of favorites **and** starred photos for Lightroom, Capture One,
+  Finder/Explorer, or plain text. Hearts and stars are independent in
+  Picstome, so the list is their union: a 3-star photo that the client did not
+  heart still appears.
 - Shows photo count, disk usage, and a per-gallery activity log; a centered
   progress modal reports the current sync phase, file and percentage. Local
   folders report how many entries have been scanned and how many photos have
@@ -137,11 +140,13 @@ A `picstome://sync` link from the web opens the review, never applies it.
   **Locate…**, which keeps the sync history. Local deletions go to
   the OS trash or a `.picstome-trash` folder inside the gallery.
 - **Edited galleries:** an `editadas`/`edit`/`exportadas`/`export` subfolder is
-  never uploaded to its parent gallery. The review can create a new private
-  gallery with the same photoshoot, and the photos are uploaded only after
-  reviewing that new gallery. This needs the v1 `POST /api/v1/galleries`
-  endpoint and `photoshoot_id` in `GET /api/v1/galleries`; with an older API the
-  app shows an update warning and leaves the folder untouched.
+  never uploaded to its parent gallery. One confirmation creates a new private
+  gallery in the same photoshoot and uploads the folder's photos. The gallery
+  is created with `keep_original_size: true`, so Picstome stores the originals
+  instead of its 2048 px web copy, even when the account's saved gallery
+  default is off. This needs the v1 `POST /api/v1/galleries` endpoint and
+  `photoshoot_id` in `GET /api/v1/galleries`; with an older API the app shows
+  an update warning and leaves the folder untouched.
 - **Logs:** per-gallery JSONL logs at `logs/<gallery-id>.log`, rotated at
   512 KB. Uploads, downloads, ratings, deletions, trash locations, errors,
   warnings, and conflicts are recorded.
