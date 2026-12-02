@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::api::ApiClient;
 use crate::config::Store;
@@ -39,8 +39,16 @@ pub struct SyncOptions {
 impl Default for SyncOptions {
     fn default() -> Self {
         Self {
-            download_concurrency: 4,
-            upload_concurrency: 3,
+            download_concurrency: concurrency_from_env(
+                "PICSTOME_DOWNLOAD_CONCURRENCY",
+                DEFAULT_DOWNLOAD_CONCURRENCY,
+                MAX_DOWNLOAD_CONCURRENCY,
+            ),
+            upload_concurrency: concurrency_from_env(
+                "PICSTOME_UPLOAD_CONCURRENCY",
+                DEFAULT_UPLOAD_CONCURRENCY,
+                MAX_UPLOAD_CONCURRENCY,
+            ),
             chunk_bytes: crate::transfer::DOWNLOAD_CHUNK_BYTES,
             parallel: crate::transfer::DOWNLOAD_PARALLEL,
             hash_concurrency: default_hash_concurrency(),
@@ -48,6 +56,26 @@ impl Default for SyncOptions {
             raw_mode: None,
         }
     }
+}
+
+/// Picstome's own web uploader keeps up to 10 requests in flight. Six hides
+/// the per-request latency of a normal connection without piling up sockets
+/// and server workers; the env overrides exist to tune it per connection.
+const DEFAULT_UPLOAD_CONCURRENCY: usize = 6;
+const DEFAULT_DOWNLOAD_CONCURRENCY: usize = 4;
+const MAX_UPLOAD_CONCURRENCY: usize = 10;
+const MAX_DOWNLOAD_CONCURRENCY: usize = 8;
+
+/// Parse a concurrency override, ignoring garbage and clamping to `1..=max`.
+/// Pure so the rules can be tested without touching the process environment.
+fn parse_concurrency(raw: Option<&str>, default: usize, max: usize) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+        .clamp(1, max)
+}
+
+fn concurrency_from_env(name: &str, default: usize, max: usize) -> usize {
+    parse_concurrency(std::env::var(name).ok().as_deref(), default, max)
 }
 
 /// Parallel hashing is disk bound; more streams than the device can serve only
@@ -1322,6 +1350,26 @@ pub(crate) struct TransferPhase {
     files_done: Arc<AtomicU64>,
     bytes_total: Option<u64>,
     bytes_done: Arc<AtomicU64>,
+    /// Files whose transfer is in flight, so the UI can say how many run at
+    /// once instead of looking like a one-by-one queue.
+    active: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Keeps a file in [`TransferPhase::active`] until the transfer future drops,
+/// including error and cancellation paths that never reach `finish_file`.
+pub(crate) struct ActiveTransfer {
+    active: Arc<Mutex<HashSet<String>>>,
+    file: String,
+}
+
+impl Drop for ActiveTransfer {
+    fn drop(&mut self) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.remove(&self.file);
+    }
 }
 
 /// Minimum bytes between two progress events of the same file. Keeps the IPC
@@ -1344,6 +1392,34 @@ impl TransferPhase {
             files_done: Arc::new(AtomicU64::new(0)),
             bytes_total: bytes_total.filter(|total| *total > 0),
             bytes_done: Arc::new(AtomicU64::new(0)),
+            active: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    fn active_files(&self) -> Vec<String> {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut files: Vec<String> = active.iter().cloned().collect();
+        files.sort();
+        files
+    }
+
+    /// Mark a file as in flight and report it, so the UI can show the
+    /// parallelism as soon as the transfer starts.
+    pub(crate) fn begin_file(&self, file: &str) -> ActiveTransfer {
+        {
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.insert(file.to_string());
+        }
+        self.emit(file, Some(0), None);
+        ActiveTransfer {
+            active: Arc::clone(&self.active),
+            file: file.to_string(),
         }
     }
 
@@ -1358,6 +1434,7 @@ impl TransferPhase {
             file_total,
             bytes_done: Some(self.bytes_done.load(Ordering::SeqCst)),
             bytes_total: self.bytes_total,
+            active: self.active_files(),
         });
     }
 
@@ -1383,6 +1460,13 @@ impl TransferPhase {
 
     /// Count a finished file and report it.
     pub(crate) fn finish_file(&self, file: &str) {
+        {
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.remove(file);
+        }
         self.files_done.fetch_add(1, Ordering::SeqCst);
         self.emit(file, None, None);
     }
@@ -1515,6 +1599,7 @@ async fn upload_one(
         path: None,
         message,
     };
+    let _active = phase.begin_file(&file.filename);
     let response = api
         .upload_photo_with_progress(
             gallery_id,
@@ -1661,6 +1746,56 @@ mod tests {
     use super::*;
     use crate::diff::compute_diff;
     use crate::model::LocalFile;
+
+    #[test]
+    fn concurrency_overrides_ignore_garbage_and_clamp() {
+        assert_eq!(parse_concurrency(None, 6, 10), 6);
+        assert_eq!(parse_concurrency(Some("9"), 6, 10), 9);
+        assert_eq!(parse_concurrency(Some(" 4 "), 6, 10), 4);
+        // Out of range values are clamped, never rejected or zero.
+        assert_eq!(parse_concurrency(Some("0"), 6, 10), 1);
+        assert_eq!(parse_concurrency(Some("99"), 6, 10), 10);
+        assert_eq!(parse_concurrency(Some("-3"), 6, 10), 6);
+        assert_eq!(parse_concurrency(Some("many"), 6, 10), 6);
+        assert_eq!(parse_concurrency(Some(""), 6, 10), 6);
+    }
+
+    #[test]
+    fn transfer_phase_reports_files_in_flight() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let phase = TransferPhase::new(
+            Arc::new(move |progress: Progress| {
+                sink.lock().unwrap().push(progress);
+            }),
+            "G1",
+            "upload",
+            2,
+            Some(200),
+        );
+
+        let first = phase.begin_file("a.jpg");
+        let second = phase.begin_file("b.jpg");
+        {
+            let events = events.lock().unwrap();
+            let last = events.last().unwrap();
+            assert_eq!(last.active, vec!["a.jpg", "b.jpg"]);
+        }
+
+        phase.finish_file("a.jpg");
+        {
+            let events = events.lock().unwrap();
+            let last = events.last().unwrap();
+            assert_eq!(last.active, vec!["b.jpg"]);
+            assert_eq!(last.done, 1);
+        }
+
+        // A failed or cancelled transfer never calls finish_file; dropping the
+        // guard must still remove it from the in-flight list.
+        drop(second);
+        drop(first);
+        assert!(phase.active_files().is_empty());
+    }
 
     fn gallery() -> GalleryEntry {
         GalleryEntry {

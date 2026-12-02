@@ -1250,8 +1250,16 @@ function transferRatio(progress) {
 /** "IMG_0001.CR3 · 12 MB / 48 MB" for the file currently moving. */
 function transferDetail(progress) {
     const file = progress.file || "";
-    if (progress.bytesTotal) {
-        return `${file} · ${formatBytes(progress.bytesDone)} / ${formatBytes(progress.bytesTotal)}`;
+    const parallel = Array.isArray(progress.active) ? progress.active.length : 0;
+    const bytes = progress.bytesTotal
+        ? `${formatBytes(progress.bytesDone)} / ${formatBytes(progress.bytesTotal)}`
+        : "";
+    if (parallel > 1 && state.strings?.transferParallel) {
+        const atOnce = fmt(state.strings.transferParallel, { n: parallel });
+        return [atOnce, bytes, file].filter(Boolean).join(" · ");
+    }
+    if (bytes) {
+        return `${file} · ${bytes}`;
     }
     return file;
 }

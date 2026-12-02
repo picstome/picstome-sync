@@ -263,6 +263,13 @@ def open_gallery(session, gallery_id):
 
 def review_ui(session):
     """Press "Review changes" and return the plan, or None when in sync."""
+    # endSync() clears the busy flag before the next render re-enables the
+    # button. A click in that window is ignored and the previous report would
+    # look like "in sync", so wait for the rendered button first.
+    wait_for(
+        session,
+        "done(!state.syncBusy && !document.getElementById('btnSync').disabled);",
+    )
     click(session, "#btnSync")
     result = wait_for(
         session,

@@ -651,6 +651,10 @@ pub struct Progress {
     /// Total bytes the phase will transfer, when every size is known.
     #[serde(default)]
     pub bytes_total: Option<u64>,
+    /// Files whose transfer is in flight right now. Transfers run several at a
+    /// time; the UI uses the length to show the parallelism.
+    #[serde(default)]
+    pub active: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

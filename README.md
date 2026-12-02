@@ -123,8 +123,12 @@ A `picstome://sync` link from the web opens the review, never applies it.
 - **Performance:** the manifest request overlaps the local walk, the first-sync
   preview reuses its walk instead of scanning twice, and every sync reports
   `timings` and `scanStats` (`hashed`, `cached`, `bytesRead`) in the activity
-  log so a no-op sync can be proven to read nothing. `PICSTOME_HASH_CONCURRENCY`
-  overrides the hashing parallelism (default: CPU count clamped to 4–8).
+  log so a no-op sync can be proven to read nothing. Uploads run six files at a
+  time and downloads four (`PICSTOME_UPLOAD_CONCURRENCY` 1–10,
+  `PICSTOME_DOWNLOAD_CONCURRENCY` 1–8); the download phase also splits each
+  large file into parallel range requests. The progress dialog shows how many
+  transfers are in flight. `PICSTOME_HASH_CONCURRENCY` overrides the hashing
+  parallelism (default: CPU count clamped to 4–8).
 - **Ratings:** the manifest `rating` (1–5) is the source of truth and is copied
   to the local file metadata via exiftool after a confirmation. A rating-only
   change never re-downloads the file. `is_favorite` drives the heart; a heart
@@ -212,6 +216,9 @@ Useful developer variables:
 | `PICSTOME_DISABLE_UPDATE_CHECK=1` | Skip the GitHub update check (tests/E2E). |
 | `PICSTOME_USE_KEYRING=1` | Store the token in the OS credential store instead of `auth.json` (may prompt for the computer password). |
 | `PICSTOME_DISABLE_KEYRING=1` | Force `auth.json` even when `PICSTOME_USE_KEYRING=1` (tests/E2E). |
+| `PICSTOME_UPLOAD_CONCURRENCY` | Uploads in flight, 1–10 (default 6). |
+| `PICSTOME_DOWNLOAD_CONCURRENCY` | Files downloaded in flight, 1–8 (default 4). |
+| `PICSTOME_HASH_CONCURRENCY` | Files hashed in parallel (default: CPU count clamped to 4–8). |
 
 ### Standalone mock API
 

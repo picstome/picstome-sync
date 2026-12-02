@@ -1201,6 +1201,7 @@ pub async fn apply_sync(
                     else {
                         return Err(transfer_error("unsafe filename in manifest".into()));
                     };
+                    let _active = phase.begin_file(&photo.filename);
                     let result = download_file(
                         &http,
                         &photo.url,
