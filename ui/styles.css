@@ -2543,3 +2543,26 @@ button.icon-only {
 #homeAttention {
     margin-bottom: 0;
 }
+
+.notice.clickable {
+    cursor: pointer;
+    transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.notice.clickable:hover {
+    border-color: var(--line-strong);
+    box-shadow: var(--shadow-md);
+}
+
+.notice.clickable:focus-visible {
+    outline: 3px solid rgba(49, 109, 97, 0.35);
+    outline-offset: 2px;
+}
+
+.notice-actions button.danger-text {
+    color: #b64538;
+}
+
+.notice-actions button.danger-text:hover {
+    background: var(--update-bg);
+}

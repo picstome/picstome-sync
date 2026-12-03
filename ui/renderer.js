@@ -1548,6 +1548,12 @@ function renderReport() {
 /** A notice element. Its buttons carry `data-action` and `data-gallery-id`. */
 function noticeView(notice) {
     const card = el("div", `notice ${notice.tone}${notice.compact ? " compact" : ""}`);
+    if (notice.opens) {
+        card.classList.add("clickable");
+        card.dataset.open = notice.galleryId;
+        card.tabIndex = 0;
+        card.title = state.strings?.actionOpen || "";
+    }
     const badge = el("span", "notice-icon");
     if (notice.cover) {
         const img = el("img", "notice-cover");
@@ -1606,7 +1612,10 @@ function galleryNotices(gallery, s) {
             icon: "folder",
             title: s.noticeFolderTitle,
             text: fmt(s.noticeFolderText, { path: gallery.localPath }),
-            actions: [{ action: "locate", label: s.actionLocate, kind: "primary", disabled: busy }],
+            actions: [
+                { action: "unlink", label: s.actionUnlink, kind: "ghost danger-text", disabled: busy },
+                { action: "locate", label: s.actionLocate, kind: "primary", disabled: busy },
+            ],
         });
     }
     const attention = gallery.attention;
@@ -1690,13 +1699,18 @@ function homeNotices(s) {
         if (attention?.changed?.length) parts.push(fmt(s.attentionChanged, { n: attention.changed.length }));
         if (state.editedProposals[gallery.galleryId]?.length) parts.push(s.editedFolderPromptTitle);
         const tone = ["error", "warn", "info"].find((t) => own.some((n) => n.tone === t));
-        const actions = [{ action: "open", label: s.actionOpen }];
-        if (!gallery.exists && !state.goneGalleries.has(gallery.galleryId)) {
+        const gone = state.goneGalleries.has(gallery.galleryId);
+        const actions = [];
+        if (gone || !gallery.exists) {
+            actions.push({ action: "unlink", label: s.actionUnlink, kind: "ghost danger-text", disabled: state.syncBusy });
+        }
+        if (!gallery.exists && !gone) {
             actions.push({ action: "locate", label: s.actionLocate, kind: "primary", disabled: state.syncBusy });
         }
         notices.push({
             tone,
             compact: true,
+            opens: true,
             galleryId: gallery.galleryId,
             cover: state.covers[gallery.galleryId],
             initial: state.covers[gallery.galleryId] ? null : initial(gallery.name),
@@ -1754,8 +1768,7 @@ async function runNoticeAction(action, galleryId) {
             await locateGallery(galleryId);
             break;
         case "unlink":
-            if (galleryId !== state.currentGalleryId) await openGallery(galleryId);
-            els.btnUnlink.click();
+            await confirmUnlink(galleryId);
             break;
         case "review":
             if (galleryId !== state.currentGalleryId) await openGallery(galleryId);
@@ -3375,8 +3388,19 @@ for (const tab of [els.tabChanges, els.tabHistory]) {
 for (const container of [els.notices, els.homeAttention]) {
     container.addEventListener("click", (event) => {
         const button = event.target.closest("button[data-action]");
-        if (!button || button.disabled) return;
-        runNoticeAction(button.dataset.action, button.dataset.galleryId);
+        if (button) {
+            if (!button.disabled) runNoticeAction(button.dataset.action, button.dataset.galleryId);
+            return;
+        }
+        const card = event.target.closest(".notice[data-open]");
+        if (card) openGallery(card.dataset.open);
+    });
+    container.addEventListener("keydown", (event) => {
+        const card = event.target.closest?.(".notice[data-open]");
+        if (card && event.target === card && (event.key === "Enter" || event.key === " ")) {
+            event.preventDefault();
+            openGallery(card.dataset.open);
+        }
     });
 }
 
@@ -3615,20 +3639,20 @@ els.detailPath.addEventListener("click", async () => {
     await invoke("open_folder", { galleryId: state.currentGalleryId });
 });
 
-els.btnUnlink.addEventListener("click", async () => {
-    if (!state.currentGalleryId) return;
-    const gallery = currentGallery();
+/** Ask, then unlink a gallery. Its local files are never touched. */
+async function confirmUnlink(galleryId) {
+    if (!galleryId || state.syncBusy) return;
+    const gallery = state.galleries.find((item) => item.galleryId === galleryId);
     const s = state.strings;
     const confirmed = await askConfirm({
         title: s.confirmUnlinkTitle,
-        message: fmt(s.confirmUnlinkMessage, {
-            name: gallery?.name || state.currentGalleryId,
-        }),
+        message: fmt(s.confirmUnlinkMessage, { name: gallery?.name || galleryId }),
         confirmLabel: s.confirmUnlinkAction,
     });
-    if (!confirmed) return;
-    await unlinkGallery(state.currentGalleryId);
-});
+    if (confirmed) await unlinkGallery(galleryId);
+}
+
+els.btnUnlink.addEventListener("click", () => confirmUnlink(state.currentGalleryId));
 
 for (const button of els.starButtons) {
     button.addEventListener("click", () => {
