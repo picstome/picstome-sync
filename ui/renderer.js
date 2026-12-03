@@ -1203,6 +1203,8 @@ function renderMain() {
         closeGalleryMenu();
         els.detailStats.textContent = "";
         els.detailLastSync.textContent = "";
+        // The RAW setting belongs to a gallery: none on the home page.
+        els.detailRawMode.classList.add("hidden");
         els.welcomeTitle.textContent = s.noGalleryTitle;
         els.welcomeHint.textContent = s.noGalleryHint;
         els.btnSync.disabled = true;
