@@ -67,6 +67,7 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
             let handle = app.handle().clone();
 
@@ -186,6 +187,7 @@ pub fn run() {
             commands::set_test_mode,
             commands::get_sync_log,
             commands::dismiss_attention,
+            commands::notify,
             commands::clear_sync_log,
             commands::frontend_ready,
             commands::dev_handle_deep_link,

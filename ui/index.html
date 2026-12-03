@@ -139,6 +139,14 @@
                 </div>
 
             </aside>
+            <!-- Drag to widen the sidebar; the width is remembered. -->
+            <div
+                class="sidebar-resizer"
+                id="sidebarResizer"
+                role="separator"
+                aria-orientation="vertical"
+                tabindex="0"
+            ></div>
 
             <main class="main-pane">
                 <header class="main-header">
@@ -440,7 +448,14 @@
                     </button>
                     <span class="env-badge hidden" id="envBadge"></span>
                 </div>
-
+                <div class="app-bar-right">
+                    <!-- While the app works on a gallery: click to go there. -->
+                    <button type="button" class="activity hidden" id="activityPill">
+                        <svg class="icon activity-icon" aria-hidden="true"><use href="#i-sync" /></svg>
+                        <span class="activity-text" id="activityText"></span>
+                        <span class="activity-bar"><span id="activityFill"></span></span>
+                    </button>
+                </div>
             </footer>
         </div>
 

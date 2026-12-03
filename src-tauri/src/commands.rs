@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 use picstome_sync_core::atomic::write_bytes;
@@ -1744,6 +1745,21 @@ pub async fn set_test_mode(
         json!({"connected": false, "reason": "api_changed"}),
     );
     Ok(view)
+}
+
+/// Tell the photographer a long operation finished while the app was in the
+/// background: one system notification. Titles and bodies come from the UI
+/// (already translated); they are trimmed so a huge gallery name cannot
+/// produce an unreadable banner.
+#[tauri::command]
+pub async fn notify(app: AppHandle, title: String, body: String) -> Result<(), ErrorPayload> {
+    let clip = |text: &str, max: usize| text.chars().take(max).collect::<String>();
+    app.notification()
+        .builder()
+        .title(clip(&title, 120))
+        .body(clip(&body, 240))
+        .show()
+        .map_err(|err| command_error(err.to_string(), "notification_failed"))
 }
 
 /// Hide a gallery's "needs your attention" notice without reviewing again.

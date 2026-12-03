@@ -168,6 +168,10 @@ const els = {
     accountDot: document.getElementById("accountDot"),
     btnUpdateApp: document.getElementById("btnUpdateApp"),
     toast: document.getElementById("toast"),
+    sidebarResizer: document.getElementById("sidebarResizer"),
+    activityPill: document.getElementById("activityPill"),
+    activityText: document.getElementById("activityText"),
+    activityFill: document.getElementById("activityFill"),
     detailStats: document.getElementById("detailStats"),
     detailLastSync: document.getElementById("detailLastSync"),
     btnSync: document.getElementById("btnSync"),
@@ -519,6 +523,9 @@ function applyStrings() {
     els.tabChanges.textContent = s.tabChanges;
     setLabel(els.tabHistory, s.tabHistory);
     els.homeAttentionTitle.textContent = s.attentionTitle;
+    setTooltip(els.activityPill, s.activityGoTo);
+    els.sidebarResizer.title = s.resizeSidebar;
+    els.sidebarResizer.setAttribute("aria-label", s.resizeSidebar);
     els.detailPath.title = s.openFolder;
     els.btnOpenWebGallery.title = s.openGalleryInPicstome;
     els.btnOpenWebGallery.setAttribute("aria-label", s.openGalleryInPicstome);
@@ -799,7 +806,7 @@ function remoteGalleryRow(gallery, s) {
     row.dataset.remote = "1";
     row.dataset.galleryId = gallery.id;
     row.dataset.galleryName = gallery.name || "Gallery";
-    row.title = s.remoteGalleryHint;
+    row.title = `${gallery.name || "Gallery"}\n${s.remoteGalleryHint}`;
 
     const avatar = remoteAvatar();
     const info = el("span", "gallery-info");
@@ -1029,7 +1036,8 @@ function renderGalleryList() {
         const row = el("button", "gallery-row");
         row.type = "button";
         row.dataset.galleryId = gallery.galleryId;
-        row.title = gallery.exists ? gallery.localPath : s.folderMissing;
+        // Long names are cut with "…": the tooltip shows the whole name.
+        row.title = `${gallery.name}\n${gallery.exists ? gallery.localPath : s.folderMissing}`;
         row.classList.toggle("selected", gallery.galleryId === state.currentGalleryId);
         row.setAttribute(
             "aria-current",
@@ -1076,6 +1084,7 @@ function renderGalleryList() {
 function homeCard({ avatar, title, lines, dataset }) {
     const card = el("button", "home-card");
     card.type = "button";
+    card.title = title;
     Object.assign(card.dataset, dataset);
     const info = el("span", "home-card-info");
     info.appendChild(el("span", "home-card-title", title));
@@ -1180,6 +1189,7 @@ function renderMain() {
         // Home is the app's front page: it carries the app's own name and
         // logo (the sidebar no longer repeats them).
         els.detailName.textContent = s.appTitle;
+        els.detailName.title = "";
         show(els.titleLogo);
         els.btnOpenWebGallery.classList.add("hidden");
         els.detailPathText.textContent = s.syncHint;
@@ -1230,6 +1240,7 @@ function renderMain() {
     els.tabChanges.setAttribute("aria-selected", String(onChanges));
     els.tabHistory.setAttribute("aria-selected", String(!onChanges));
     els.detailName.textContent = gallery.name;
+    els.detailName.title = gallery.name;
     els.btnOpenWebGallery.classList.remove("hidden");
     els.btnOpenWebGallery.title = s.openGalleryInPicstome;
     els.btnOpenWebGallery.setAttribute("aria-label", s.openGalleryInPicstome);
@@ -1367,9 +1378,32 @@ function renderSteps(container, current) {
  * can look at other galleries meanwhile; it shows only on the gallery being
  * worked on.
  */
+/**
+ * App-bar pill while the app works on a gallery, whichever gallery is on
+ * screen: what it is doing and how far. Clicking it goes to that gallery.
+ */
+function renderActivity() {
+    const s = state.strings;
+    if (!s || !state.syncBusy || !state.syncTarget) {
+        hide(els.activityPill);
+        return;
+    }
+    show(els.activityPill);
+    const mode = state.syncTarget.mode;
+    const view = syncProgressView(state.progress || { phase: "manifest" }, s);
+    const verb = mode === "review" ? s.reviewing : s.applyingShort;
+    const percent = typeof view.ratio === "number" ? ` · ${Math.round(view.ratio * 100)}%` : "";
+    els.activityText.textContent = `${verb} ${state.syncTarget.name || ""}${percent}`;
+    els.activityPill.classList.toggle("indeterminate", typeof view.ratio !== "number");
+    els.activityFill.style.width = typeof view.ratio === "number" ? `${Math.max(4, view.ratio * 100)}%` : "";
+    // On the gallery being worked on, the pill only repeats the panel.
+    els.activityPill.classList.toggle("here", state.syncTarget.galleryId === state.currentGalleryId);
+}
+
 function renderProgress() {
     const s = state.strings;
     if (!s) return;
+    renderActivity();
     const here =
         state.syncBusy &&
         state.syncTarget?.galleryId === state.currentGalleryId &&
@@ -1805,6 +1839,63 @@ async function dismissAttention(galleryId) {
     }
     await refreshState();
     if (galleryId === state.currentGalleryId) refreshLog();
+}
+
+/* Finish signal
+ *
+ * A soft two-note chime when an apply ends, and a system notification when
+ * the app is in the background (the photographer went to do something else
+ * during a long download). WebKit only plays audio from a context created
+ * during a click, so the context is made on the first click and reused.
+ */
+let chimeContext = null;
+document.addEventListener(
+    "pointerdown",
+    () => {
+        if (chimeContext) return;
+        try {
+            const Context = window.AudioContext || window.webkitAudioContext;
+            if (Context) chimeContext = new Context();
+        } catch {
+            chimeContext = null;
+        }
+    },
+    { capture: true },
+);
+
+function playChime() {
+    const ctx = chimeContext;
+    if (!ctx) return;
+    try {
+        if (ctx.state === "suspended") ctx.resume();
+        const start = ctx.currentTime + 0.02;
+        for (const [index, frequency] of [880, 1318.51].entries()) {
+            const at = start + index * 0.13;
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = "sine";
+            osc.frequency.value = frequency;
+            gain.gain.setValueAtTime(0.0001, at);
+            gain.gain.exponentialRampToValueAtTime(0.09, at + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.6);
+            osc.connect(gain).connect(ctx.destination);
+            osc.start(at);
+            osc.stop(at + 0.65);
+        }
+    } catch {
+        // Sound is a nicety; never let it break the flow.
+    }
+}
+
+/** Chime, plus a system notification if the window is not in front. */
+async function signalFinished(title, body) {
+    playChime();
+    if (document.hasFocus()) return;
+    try {
+        await invoke("notify", { title, body });
+    } catch {
+        // Notifications may be disabled for the app; the toast still shows.
+    }
 }
 
 /** A short message at the bottom that fades out: an echo, never the only way to learn something. */
@@ -3064,11 +3155,17 @@ async function applyReview() {
         const moved = reportMoved(state.report);
         const issues = reportIssues(state.report);
         const s = state.strings;
-        showToast(
-            [moved ? fmt(s.toastApplied, { n: moved }) : s.inSync, issues ? fmt(s.toastIssues, { n: issues }) : ""]
-                .filter(Boolean)
-                .join(" · "),
-        );
+        const summary = [
+            moved ? fmt(s.toastApplied, { n: moved }) : s.inSync,
+            issues ? fmt(s.toastIssues, { n: issues }) : "",
+        ]
+            .filter(Boolean)
+            .join(" · ");
+        showToast(summary);
+        const name = state.galleries.find((item) => item.galleryId === review.galleryId)?.name;
+        signalFinished(s.notifyAppliedTitle, `${name || review.plan.name} · ${summary}`);
+    } else if (state.report) {
+        signalFinished(state.strings.syncFailed, review.plan.name || "");
     }
 }
 
@@ -3374,6 +3471,71 @@ els.btnSync.addEventListener("click", () => {
     const gallery = currentGallery();
     if (gallery && !gallery.exists) locateCurrent();
     else reviewCurrent();
+});
+
+els.activityPill.addEventListener("click", () => {
+    const target = state.syncTarget?.galleryId;
+    if (!target) return;
+    state.tab = "changes";
+    if (target !== state.currentGalleryId) openGallery(target);
+    else renderAll();
+});
+
+/* Sidebar width: dragged by the photographer and remembered (per computer). */
+const SIDEBAR_KEY = "picstome.sidebarWidth";
+const SIDEBAR_MIN = 220;
+
+function sidebarMax() {
+    return Math.max(SIDEBAR_MIN, Math.min(560, Math.round(window.innerWidth * 0.5)));
+}
+
+function setSidebarWidth(width, save = false) {
+    const clamped = Math.round(Math.min(sidebarMax(), Math.max(SIDEBAR_MIN, width)));
+    document.documentElement.style.setProperty("--sidebar-width", `${clamped}px`);
+    if (save) {
+        try {
+            localStorage.setItem(SIDEBAR_KEY, String(clamped));
+        } catch {
+            // Private storage may be unavailable; the width just is not kept.
+        }
+    }
+}
+
+try {
+    const saved = Number(localStorage.getItem(SIDEBAR_KEY));
+    if (saved) setSidebarWidth(saved);
+} catch {
+    // Keep the default width.
+}
+
+els.sidebarResizer.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    els.sidebarResizer.setPointerCapture(event.pointerId);
+    document.body.classList.add("resizing");
+    const move = (e) => setSidebarWidth(e.clientX);
+    const up = (e) => {
+        setSidebarWidth(e.clientX, true);
+        document.body.classList.remove("resizing");
+        els.sidebarResizer.removeEventListener("pointermove", move);
+        els.sidebarResizer.removeEventListener("pointerup", up);
+    };
+    els.sidebarResizer.addEventListener("pointermove", move);
+    els.sidebarResizer.addEventListener("pointerup", up);
+});
+els.sidebarResizer.addEventListener("keydown", (event) => {
+    const current = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--sidebar-width"), 10) || 286;
+    if (event.key === "ArrowLeft") setSidebarWidth(current - 16, true);
+    else if (event.key === "ArrowRight") setSidebarWidth(current + 16, true);
+    else return;
+    event.preventDefault();
+});
+els.sidebarResizer.addEventListener("dblclick", () => {
+    try {
+        localStorage.removeItem(SIDEBAR_KEY);
+    } catch {
+        // Nothing saved.
+    }
+    document.documentElement.style.removeProperty("--sidebar-width");
 });
 
 for (const tab of [els.tabChanges, els.tabHistory]) {
