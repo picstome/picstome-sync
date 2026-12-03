@@ -261,6 +261,7 @@ pub async fn build_state(state: &AppState) -> AppStateView {
                 .unwrap_or((0, 0));
             GalleryView {
                 exists: folder_exists(&entry.local_path),
+                attention: gallery_attention(&state.store, &entry.gallery_id),
                 entry,
                 photo_count,
                 local_bytes,
@@ -448,6 +449,11 @@ fn append_sync_log(store: &Store, report: &SyncReport) {
             "remoteFilename": item.remote.filename,
         })).collect::<Vec<_>>(),
         "errors": report.errors.iter().map(|item| item.message.clone()).collect::<Vec<_>>(),
+        "errorItems": report.errors.iter().map(|item| json!({
+            "filename": item.filename,
+            "path": item.path,
+            "message": item.message,
+        })).collect::<Vec<_>>(),
         "warnings": report.warnings.iter().map(|item| json!({
             "kind": item.kind,
             "filename": item.filename,
@@ -481,6 +487,97 @@ fn append_sync_error_log(store: &Store, gallery_id: &str, message: &str) {
         "message": message,
     });
     append_log_line(gallery_log_path(store, gallery_id), entry);
+}
+
+/// Bytes read from the end of a gallery log to find its latest sync outcome.
+/// One sync entry is a single line; a huge first sync can exceed this, and
+/// the whole file is read then.
+const LOG_TAIL_BYTES: u64 = 256 * 1024;
+
+/// The last lines of a log, newest first, without reading the whole file.
+fn tail_log_entries(path: &std::path::Path) -> Vec<serde_json::Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let start = len.saturating_sub(LOG_TAIL_BYTES);
+    let mut text = String::new();
+    if file.seek(SeekFrom::Start(start)).is_err() || file.read_to_string(&mut text).is_err() {
+        return Vec::new();
+    }
+    let mut lines: Vec<&str> = text.lines().collect();
+    // The first line of a tail read may be cut in half.
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    let entries: Vec<serde_json::Value> = lines
+        .iter()
+        .rev()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    if entries.is_empty() && start > 0 {
+        return read_log_entries(path, usize::MAX)
+            .into_iter()
+            .rev()
+            .collect();
+    }
+    entries
+}
+
+/// What the latest apply of a gallery left for the photographer: files that
+/// failed and files that changed after the review. `None` when it went fine,
+/// when the photographer dismissed it, or when nothing was applied yet.
+fn gallery_attention(store: &Store, gallery_id: &str) -> Option<serde_json::Value> {
+    let id = sanitize_gallery_id(gallery_id)?;
+    for entry in tail_log_entries(&gallery_log_path(store, &id)) {
+        match entry.get("kind").and_then(serde_json::Value::as_str) {
+            Some("dismissed") => return None,
+            Some("sync_error") => {
+                return Some(json!({
+                    "at": entry.get("at"),
+                    "error": entry.get("message"),
+                    "failed": [],
+                    "changed": [],
+                }));
+            }
+            Some("sync") => {
+                let names = |key: &str| -> Vec<serde_json::Value> {
+                    entry
+                        .get(key)
+                        .and_then(serde_json::Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                let failed: Vec<serde_json::Value> = if entry.get("errorItems").is_some() {
+                    names("errorItems")
+                        .into_iter()
+                        .map(|item| {
+                            item.get("filename")
+                                .filter(|name| !name.is_null())
+                                .or_else(|| item.get("message"))
+                                .cloned()
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                } else {
+                    names("errors")
+                };
+                let changed = names("skippedChanged");
+                if failed.is_empty() && changed.is_empty() {
+                    return None;
+                }
+                return Some(json!({
+                    "at": entry.get("at"),
+                    "failed": failed,
+                    "changed": changed,
+                }));
+            }
+            // Ratings and deletions do not settle a sync outcome.
+            _ => continue,
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1649,6 +1746,23 @@ pub async fn set_test_mode(
     Ok(view)
 }
 
+/// Hide a gallery's "needs your attention" notice without reviewing again.
+/// The outcome stays in the gallery's history.
+#[tauri::command]
+pub async fn dismiss_attention(
+    state: State<'_, AppState>,
+    gallery_id: String,
+) -> Result<serde_json::Value, ErrorPayload> {
+    let Some(id) = sanitize_gallery_id(&gallery_id) else {
+        return Err(invalid_gallery());
+    };
+    append_log_line(
+        gallery_log_path(&state.store, &id),
+        json!({ "kind": "dismissed", "at": now_millis(), "galleryId": id }),
+    );
+    Ok(json!({"ok": true}))
+}
+
 #[tauri::command]
 pub async fn get_sync_log(
     state: State<'_, AppState>,
@@ -1877,6 +1991,50 @@ pub fn open_update_page(app: AppHandle, url: String) -> Result<Value, ErrorPaylo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attention_follows_the_latest_sync_until_dismissed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        let log = gallery_log_path(&store, "G1");
+        assert!(
+            gallery_attention(&store, "G1").is_none(),
+            "no history, nothing to show"
+        );
+
+        append_log_line(
+            log.clone(),
+            json!({"kind": "sync", "at": 1, "errors": ["boom"],
+                   "errorItems": [{"filename": "A.jpg", "message": "boom"}],
+                   "skippedChanged": ["B.jpg"]}),
+        );
+        // A later rating does not settle the sync outcome.
+        append_log_line(log.clone(), json!({"kind": "rating", "at": 2, "rated": 3}));
+        let attention = gallery_attention(&store, "G1").expect("failed and changed files");
+        assert_eq!(attention["failed"], json!(["A.jpg"]));
+        assert_eq!(attention["changed"], json!(["B.jpg"]));
+
+        append_log_line(log.clone(), json!({"kind": "dismissed", "at": 3}));
+        assert!(gallery_attention(&store, "G1").is_none(), "dismissed");
+
+        append_log_line(
+            log.clone(),
+            json!({"kind": "sync_error", "at": 4, "message": "offline"}),
+        );
+        assert_eq!(
+            gallery_attention(&store, "G1").unwrap()["error"],
+            json!("offline")
+        );
+
+        append_log_line(
+            log,
+            json!({"kind": "sync", "at": 5, "errors": [], "skippedChanged": []}),
+        );
+        assert!(
+            gallery_attention(&store, "G1").is_none(),
+            "a clean apply settles it"
+        );
+    }
 
     #[test]
     fn compares_update_versions() {

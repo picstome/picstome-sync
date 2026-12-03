@@ -636,6 +636,20 @@ def main():
         report = apply_ui(session)
         assert report["skippedChanged"] == ["EDITED_AFTER_REVIEW.jpg"], report_summary(report)
         assert not report["uploaded"], report_summary(report)
+        # The skipped file is a notice of the gallery (and on the home page)
+        # until it is reviewed again or dismissed.
+        notice = wait_for(
+            session,
+            "const n = document.querySelector('#notices .notice.warn .notice-title');"
+            " done(n ? n.textContent : null);",
+        )
+        log("notice:", notice)
+        attention = next(g for g in js_invoke(session, "get_state", {})["galleries"] if g["galleryId"] == gallery)
+        assert attention.get("attention", {}).get("changed") == ["EDITED_AFTER_REVIEW.jpg"], attention
+        click(session, '#notices button[data-action="dismiss"]')
+        wait_for(session, "done(!document.querySelector('#notices .notice'));")
+        attention = next(g for g in js_invoke(session, "get_state", {})["galleries"] if g["galleryId"] == gallery)
+        assert "attention" not in attention, attention
         os.remove(edited)
 
         # 8. Mass delete guard: Apply stays disabled until the count is typed.
@@ -709,16 +723,19 @@ def main():
                 item["filename"] == "EDIT_01.jpg" for item in plan["uploads"]
             ), summarize(plan)
 
+            # The proposal is a notice of the gallery with its own button,
+            # not a dialog.
             prompt = wait_for(
                 session,
-                "done(state.confirm.open && state.confirm.kind === 'edited_gallery'"
-                " ? {title: state.confirm.title, message: state.confirm.message} : null);",
+                "const b = document.querySelector('#notices button[data-action=\"edited-create\"]');"
+                " done(b ? b.closest('.notice').textContent : null);",
                 timeout=60,
             )
-            assert "MiBoda - Editadas" in prompt["message"], prompt
+            assert "MiBoda - Editadas" in prompt, prompt
+            assert not ui(session, "done(state.confirm.open);"), "no dialog for edited folders"
             screenshot(session, "edited-gallery-prompt.png")
 
-            click(session, "#btnConfirmOk")
+            click(session, '#notices button[data-action="edited-create"]')
             result = wait_for(
                 session,
                 "done(!state.syncBusy && state.editedResult ? state.editedResult : null);",

@@ -1,4 +1,4 @@
-#![recursion_limit = "1024"]
+#![recursion_limit = "2048"]
 
 pub mod auth;
 pub mod commands;
@@ -185,6 +185,7 @@ pub fn run() {
             commands::open_gallery_in_picstome,
             commands::set_test_mode,
             commands::get_sync_log,
+            commands::dismiss_attention,
             commands::clear_sync_log,
             commands::frontend_ready,
             commands::dev_handle_deep_link,

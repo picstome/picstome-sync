@@ -93,6 +93,16 @@ const state = {
     review: null,
     /** Result of the one-shot edited-folder creation, shown inside the review. */
     editedResult: null,
+    /** Visible tab of the selected gallery: "changes" or "history". */
+    tab: "changes",
+    /** Newer release found on GitHub: { latestVersion, currentVersion, url }. */
+    update: null,
+    /** The photographer said "Not now" to this version. */
+    updateDismissed: null,
+    /** Linked galleries that no longer exist in Picstome (this session). */
+    goneGalleries: new Set(),
+    /** Edited subfolders the last review found, by gallery id. */
+    editedProposals: {},
 };
 
 const els = {
@@ -143,7 +153,21 @@ const els = {
     detailPath: document.getElementById("detailPath"),
     detailPathText: document.getElementById("detailPathText"),
     pathRow: document.getElementById("pathRow"),
-    mainFooter: document.getElementById("mainFooter"),
+    btnGalleryMenu: document.getElementById("btnGalleryMenu"),
+    galleryMenu: document.getElementById("galleryMenu"),
+    btnMenuOpenFolder: document.getElementById("btnMenuOpenFolder"),
+    btnMenuRaw: document.getElementById("btnMenuRaw"),
+    notices: document.getElementById("notices"),
+    galleryTabs: document.getElementById("galleryTabs"),
+    tabChanges: document.getElementById("tabChanges"),
+    tabHistory: document.getElementById("tabHistory"),
+    historyCount: document.getElementById("historyCount"),
+    homeAttentionSection: document.getElementById("homeAttentionSection"),
+    homeAttentionTitle: document.getElementById("homeAttentionTitle"),
+    homeAttention: document.getElementById("homeAttention"),
+    accountDot: document.getElementById("accountDot"),
+    btnUpdateApp: document.getElementById("btnUpdateApp"),
+    toast: document.getElementById("toast"),
     detailStats: document.getElementById("detailStats"),
     detailLastSync: document.getElementById("detailLastSync"),
     btnSync: document.getElementById("btnSync"),
@@ -167,13 +191,10 @@ const els = {
     progressBar: document.getElementById("progressBar"),
     progressFill: document.getElementById("progressFill"),
     progressText: document.getElementById("progressText"),
-    syncModal: document.getElementById("syncModal"),
-    syncModalTitle: document.getElementById("syncModalTitle"),
-    syncModalPhase: document.getElementById("syncModalPhase"),
-    syncModalFill: document.getElementById("syncModalFill"),
-    syncModalFile: document.getElementById("syncModalFile"),
-    syncModalPercent: document.getElementById("syncModalPercent"),
-    syncModalHint: document.getElementById("syncModalHint"),
+    progressSteps: document.getElementById("progressSteps"),
+    progressHint: document.getElementById("progressHint"),
+    reviewSteps: document.getElementById("reviewSteps"),
+    reportSteps: document.getElementById("reportSteps"),
 
     review: document.getElementById("review"),
     reviewTitle: document.getElementById("reviewTitle"),
@@ -189,16 +210,14 @@ const els = {
     reportSummary: document.getElementById("reportSummary"),
     reportTime: document.getElementById("reportTime"),
     reportCounts: document.getElementById("reportCounts"),
-    reportErrors: document.getElementById("reportErrors"),
-    reportWarnings: document.getElementById("reportWarnings"),
+    reportFilesWrap: document.getElementById("reportFilesWrap"),
+    reportFilesToggle: document.getElementById("reportFilesToggle"),
     reportFiles: document.getElementById("reportFiles"),
     reportIgnored: document.getElementById("reportIgnored"),
     reportIgnoredText: document.getElementById("reportIgnoredText"),
     btnIncludeIgnored: document.getElementById("btnIncludeIgnored"),
-    syncLog: document.getElementById("syncLog"),
-    syncLogTitle: document.getElementById("syncLogTitle"),
-    syncLogCount: document.getElementById("syncLogCount"),
-    syncLogEntries: document.getElementById("syncLogEntries"),
+    history: document.getElementById("history"),
+    historyEntries: document.getElementById("historyEntries"),
     btnClearLog: document.getElementById("btnClearLog"),
 
     infoModal: document.getElementById("infoModal"),
@@ -298,9 +317,18 @@ function setTooltip(button, text) {
     button.setAttribute("aria-label", text);
 }
 
-function fmt(template, vars) {
-    return String(template || "").replace(/\{(\w+)\}/g, (match, key) =>
-        key in vars ? String(vars[key]) : match,
+/**
+ * Fill `{name}` placeholders. `{n:photo|photos}` picks the singular or the
+ * plural form from the value of `n`, so texts never show "photo(s)".
+ */
+function fmt(template, vars = {}) {
+    return String(template || "").replace(
+        /\{(\w+)(?::([^|{}]*)\|([^{}]*))?\}/g,
+        (match, key, one, many) => {
+            if (!(key in vars)) return match;
+            if (one === undefined) return String(vars[key]);
+            return Number(vars[key]) === 1 ? one : many;
+        },
     );
 }
 
@@ -371,8 +399,9 @@ function warningText(warning) {
     return warning.message || "";
 }
 
-function syncErrorReport(err) {
+function syncErrorReport(err, galleryId = state.currentGalleryId) {
     return {
+        galleryId,
         counts: {},
         downloaded: [],
         uploaded: [],
@@ -383,10 +412,18 @@ function syncErrorReport(err) {
     };
 }
 
-/** The header sync button: label plus a spinning icon while busy. */
+/**
+ * The header's primary button is always the gallery's next step: "Review
+ * changes", or "Locate folder…" when its folder is gone.
+ */
 function renderSyncButton(s) {
-    setLabel(els.btnSync, state.syncBusy ? s.reviewing : s.review);
-    els.btnSync.classList.toggle("busy", state.syncBusy);
+    const gallery = currentGallery();
+    const missing = gallery && !gallery.exists;
+    const busyHere = state.syncBusy && state.syncTarget?.galleryId === gallery?.galleryId;
+    const busyLabel = state.syncTarget?.mode === "review" ? s.reviewing : s.applyingShort;
+    setLabel(els.btnSync, busyHere ? busyLabel : missing ? s.actionLocate : s.review);
+    els.btnSync.querySelector("use")?.setAttribute("href", missing ? "#i-folder" : "#i-sync");
+    els.btnSync.classList.toggle("busy", busyHere);
 }
 
 function formatBytes(bytes) {
@@ -476,7 +513,12 @@ function applyStrings() {
     renderSyncButton(s);
     setLabel(els.btnChangeFolder, s.changeFolder);
     els.btnChangeFolder.title = s.changeFolder;
-    setLabel(els.btnUnlink, s.unlink);
+    setLabel(els.btnUnlink, s.actionUnlink);
+    setLabel(els.btnMenuOpenFolder, s.openFolder);
+    setTooltip(els.btnGalleryMenu, s.galleryMenu);
+    els.tabChanges.textContent = s.tabChanges;
+    setLabel(els.tabHistory, s.tabHistory);
+    els.homeAttentionTitle.textContent = s.attentionTitle;
     els.detailPath.title = s.openFolder;
     els.btnOpenWebGallery.title = s.openGalleryInPicstome;
     els.btnOpenWebGallery.setAttribute("aria-label", s.openGalleryInPicstome);
@@ -504,7 +546,6 @@ function applyStrings() {
     els.btnRatingCancel.textContent = s.notNow;
     els.btnRatingClose.textContent = s.infoClose;
     els.btnRatingFolder.textContent = s.chooseFolder;
-    els.syncLogTitle.textContent = s.activityLog;
     els.btnClearLog.textContent = s.clearLog;
     els.btnConfirmCancel.textContent = s.cancel;
     for (const button of els.starButtons) {
@@ -1007,7 +1048,13 @@ function renderGalleryList() {
                   )
                 : el("span", "gallery-meta warn", s.folderMissing),
         );
-        row.append(galleryAvatar(gallery), info);
+        const avatar = galleryAvatar(gallery);
+        const tone = galleryTone(gallery);
+        if (tone) avatar.appendChild(el("span", `status-dot ${tone}`));
+        if (state.syncBusy && state.syncTarget?.galleryId === gallery.galleryId) {
+            avatar.appendChild(el("span", "status-dot busy"));
+        }
+        row.append(avatar, info);
         els.galleryList.appendChild(row);
     }
     if (collapsible) {
@@ -1052,6 +1099,10 @@ function renderHome() {
     els.homeEmptyTitle.textContent = s.homeEmptyTitle;
     els.homeEmptyHint.textContent = s.homeEmptyHint;
 
+    const attention = homeNotices(s);
+    els.homeAttention.replaceChildren(...attention.map(noticeView));
+    els.homeAttentionSection.classList.toggle("hidden", attention.length === 0);
+
     const synced = sortedGalleries().slice(0, 6);
     els.homeSynced.replaceChildren(
         ...synced.map((gallery) =>
@@ -1094,12 +1145,17 @@ function renderHome() {
     els.homeRemoteStatus.classList.toggle("hidden", !status);
     const remoteVisible = state.auth.connected && (remote.length > 0 || Boolean(status));
     els.homeRemoteSection.classList.toggle("hidden", !remoteVisible);
-    els.homeEmpty.classList.toggle("hidden", synced.length > 0 || remoteVisible);
+    els.homeEmpty.classList.toggle(
+        "hidden",
+        synced.length > 0 || remoteVisible || attention.length > 0,
+    );
 }
 
 /** Leave the selected gallery and show the home page. */
 function goHome() {
-    if (state.review) discardReview();
+    const applying = state.syncBusy && state.syncTarget?.galleryId === state.review?.galleryId;
+    if (state.review && !applying) discardReview();
+    closeGalleryMenu();
     state.currentGalleryId = null;
     state.report = null;
     renderAll();
@@ -1131,43 +1187,53 @@ function renderMain() {
         els.detailPath.classList.add("hidden");
         els.detailPath.classList.remove("warn");
         els.pathRow.classList.add("hidden");
-        els.mainFooter.classList.add("hidden");
+        hide(els.galleryTabs);
+        hide(els.notices);
+        hide(els.history);
+        closeGalleryMenu();
         els.detailStats.textContent = "";
         els.detailLastSync.textContent = "";
         els.welcomeTitle.textContent = s.noGalleryTitle;
         els.welcomeHint.textContent = s.noGalleryHint;
         els.btnSync.disabled = true;
         els.btnFavoritesList.disabled = true;
-        els.btnChangeFolder.disabled = true;
-        els.btnUnlink.disabled = true;
         return;
     }
 
     hide(els.welcome);
     hide(els.home);
     hide(els.titleLogo);
+    const onChanges = state.tab === "changes";
     const reviewing = state.review?.galleryId === gallery.galleryId;
+    const busyHere = state.syncBusy && state.syncTarget?.galleryId === gallery.galleryId;
+    const busyElsewhere = state.syncBusy && !busyHere;
+    const reportHere = Boolean(state.report) && reportGalleryId(state.report) === gallery.galleryId;
+    // A missing folder is explained by its notice; there is nothing to review.
     const showIdle =
-        !state.syncBusy &&
-        !state.report &&
-        !state.progress &&
-        !reviewing;
+        onChanges && gallery.exists && !busyHere && !reportHere && !reviewing;
     els.idleState.classList.toggle("hidden", !showIdle);
-    // A missing folder cannot be synced: the idle card offers to locate it
-    // instead (keeps the sync history, unlike "Change folder").
-    els.idleTitle.textContent = gallery.exists ? s.readyToReview : s.folderMissing;
-    els.idleHint.textContent = gallery.exists ? s.reviewIdleHint : s.folderMissingHint;
-    els.btnIdleSync.textContent = gallery.exists ? s.review : s.locate;
-    els.idleState.classList.toggle("warn", !gallery.exists);
-    els.idleState
-        .querySelector(".idle-icon use")
-        ?.setAttribute("href", gallery.exists ? "#i-sync" : "#i-folder");
+    els.idleTitle.textContent = s.readyToReview;
+    els.idleHint.textContent = busyElsewhere
+        ? fmt(s.busyElsewhere, { name: state.syncTarget?.name || "" })
+        : s.reviewIdleHint;
+    els.btnIdleSync.textContent = s.review;
+    els.btnIdleSync.disabled = state.syncBusy;
+    els.idleState.classList.remove("warn");
+    els.idleState.querySelector(".idle-icon use")?.setAttribute("href", "#i-sync");
+
+    const notices = galleryNotices(gallery, s);
+    els.notices.replaceChildren(...notices.map(noticeView));
+    els.notices.classList.toggle("hidden", notices.length === 0);
+    show(els.galleryTabs);
+    els.tabChanges.classList.toggle("active", onChanges);
+    els.tabHistory.classList.toggle("active", !onChanges);
+    els.tabChanges.setAttribute("aria-selected", String(onChanges));
+    els.tabHistory.setAttribute("aria-selected", String(!onChanges));
     els.detailName.textContent = gallery.name;
     els.btnOpenWebGallery.classList.remove("hidden");
     els.btnOpenWebGallery.title = s.openGalleryInPicstome;
     els.btnOpenWebGallery.setAttribute("aria-label", s.openGalleryInPicstome);
     els.pathRow.classList.remove("hidden");
-    els.mainFooter.classList.remove("hidden");
     els.detailPath.classList.remove("hidden");
     els.detailPathText.textContent = gallery.exists ? gallery.localPath : s.folderMissing;
     els.detailPath.classList.toggle("warn", !gallery.exists);
@@ -1186,13 +1252,17 @@ function renderMain() {
     els.detailLastSync.textContent = fmt(s.lastSyncAt, {
         date: formatDate(gallery.lastSyncAt),
     });
-    els.btnSync.disabled = state.syncBusy || !gallery.exists;
+    els.btnSync.disabled = state.syncBusy;
     renderSyncButton(s);
     // Folder changes and unlinking rewrite the gallery state the running
     // sync is using; the backend refuses them too, so do not offer them.
     els.btnFavoritesList.disabled = false;
     els.btnChangeFolder.disabled = state.syncBusy;
     els.btnUnlink.disabled = state.syncBusy;
+    els.btnMenuOpenFolder.disabled = !gallery.exists;
+    setLabel(els.btnMenuRaw, rawLabels[gallery.rawMode] || s.rawModeJpegOnly);
+    els.btnMenuRaw.classList.toggle("hidden", !gallery.rawMode);
+    els.btnMenuRaw.disabled = state.syncBusy;
 }
 
 function syncProgressView(progress, s) {
@@ -1275,70 +1345,109 @@ function paintBar(fill, percent, ratio) {
     }
 }
 
+/**
+ * Review → Choose → Apply → Done, the four steps of every sync. `current` is
+ * the index of the step in progress; 4 marks them all done.
+ */
+function renderSteps(container, current) {
+    const s = state.strings;
+    const labels = [s.stepReview, s.stepChoose, s.stepApply, s.stepDone];
+    container.replaceChildren(
+        ...labels.flatMap((label, index) => {
+            const done = index < current || current >= 3;
+            const step = el("span", `step${done ? " done" : ""}${index === current ? " now" : ""}`);
+            step.append(el("i", "", done ? "✓" : String(index + 1)), el("span", "", label));
+            return index ? [el("span", "step-sep"), step] : [step];
+        }),
+    );
+}
+
+/**
+ * Progress lives in the gallery's own panel (no dialog), so the photographer
+ * can look at other galleries meanwhile; it shows only on the gallery being
+ * worked on.
+ */
 function renderProgress() {
     const s = state.strings;
     if (!s) return;
-    if (!state.syncBusy || !state.progress) {
+    const here =
+        state.syncBusy &&
+        state.syncTarget?.galleryId === state.currentGalleryId &&
+        state.tab === "changes";
+    if (!here) {
         hide(els.progressWrap);
         return;
     }
     show(els.progressWrap);
-    const view = syncProgressView(state.progress, s);
-    els.progressTitle.textContent = view.title;
-    els.progressBar.classList.toggle("indeterminate", typeof view.ratio !== "number");
-    paintBar(els.progressFill, els.progressPercent, view.ratio);
-    els.progressText.textContent = view.detail;
-}
-
-function renderSyncModal() {
-    if (!state.strings) return;
-    if (!state.syncBusy) {
-        hide(els.syncModal);
-        return;
-    }
-    const s = state.strings;
-    const progress = state.progress || { phase: "manifest" };
-    const view = syncProgressView(progress, s);
-    const name = state.syncTarget?.name;
-    show(els.syncModal);
     const mode = state.syncTarget?.mode;
+    const view = syncProgressView(state.progress || { phase: "manifest" }, s);
     const title =
         mode === "edited"
             ? s.creatingEditedGallery
             : mode === "apply"
               ? s.applyingGallery
               : s.reviewingGallery;
-    els.syncModalTitle.textContent = fmt(title, {
-        name: name || "",
-    });
-    els.syncModalPhase.textContent = view.title;
-    els.syncModalFile.textContent = view.detail;
-    els.syncModalHint.textContent = s.syncModalHint;
-    els.syncModal
-        .querySelector(".sync-modal")
-        ?.classList.toggle("indeterminate", typeof view.ratio !== "number");
-    paintBar(els.syncModalFill, els.syncModalPercent, view.ratio);
+    renderSteps(els.progressSteps, mode === "review" ? 0 : 2);
+    els.progressTitle.textContent = fmt(title, { name: state.syncTarget?.name || "" });
+    els.progressBar.classList.toggle("indeterminate", typeof view.ratio !== "number");
+    paintBar(els.progressFill, els.progressPercent, view.ratio);
+    els.progressText.textContent = [view.title, view.detail].filter(Boolean).join(" · ");
+    els.progressHint.textContent = s.progressBrowseHint;
 }
 
-function renderReport() {
-    const s = state.strings;
-    const report = state.report;
-    if (!s || !report) {
-        hide(els.report);
-        return;
-    }
-    show(els.report);
-    const failed = (report.errors?.length || 0) > 0;
-    const moved =
+/** Gallery a report belongs to (error reports carry it too). */
+function reportGalleryId(report) {
+    return report?.galleryId || null;
+}
+
+/** How many things an apply actually did. */
+function reportMoved(report) {
+    return (
         (report.downloaded?.length || 0) +
         (report.uploaded?.length || 0) +
         (report.trashedLocal?.length || 0) +
         (report.deletedRemote?.length || 0) +
         (report.remoteDeletedResolved || 0) +
         (report.createdGalleries?.length || 0) +
-        (report.ratingsResult?.rated || 0);
-    const idle = moved === 0;
-    els.reportSummary.textContent = failed ? s.syncFailed : idle ? s.inSync : s.syncDone;
+        (report.ratingsResult?.rated || 0)
+    );
+}
+
+/** Files left undone by an apply: failed, or changed after the review. */
+function reportIssues(report) {
+    return (report.errors?.length || 0) + (report.skippedChanged?.length || 0);
+}
+
+/**
+ * The "Done" card: a summary in chips and the file list folded away. What
+ * needs an action (failed or changed files) is a notice above the tabs, not
+ * a line in here.
+ */
+function renderReport() {
+    const s = state.strings;
+    const report = state.report;
+    const here =
+        report &&
+        reportGalleryId(report) === state.currentGalleryId &&
+        state.tab === "changes" &&
+        !(state.syncBusy && state.syncTarget?.galleryId === state.currentGalleryId);
+    if (!s || !here) {
+        hide(els.report);
+        return;
+    }
+    show(els.report);
+    const moved = reportMoved(report);
+    const issues = reportIssues(report);
+    // A command that failed outright has no counters: only its message.
+    const failed = issues > 0 && moved === 0 && !report.downloaded?.length && !report.planId;
+    const idle = moved === 0 && issues === 0;
+    els.reportSummary.textContent = failed
+        ? s.syncFailed
+        : idle
+          ? s.inSync
+          : issues
+            ? fmt(s.reportDoneIssues, { n: issues })
+            : fmt(s.reportDone, { n: moved });
     els.reportIcon.classList.toggle("error", failed);
     els.reportIconUse.setAttribute("href", failed ? "#i-alert" : "#i-check");
     els.reportSummary.parentElement.className = `report-title ${failed ? "error" : "ok"}`;
@@ -1346,102 +1455,67 @@ function renderReport() {
         state.lang === "es" ? "es-ES" : "en-US",
         { hour: "2-digit", minute: "2-digit" },
     );
+    els.reportSteps.classList.toggle("hidden", failed || idle);
+    if (!failed && !idle) renderSteps(els.reportSteps, 3);
 
-    els.reportCounts.replaceChildren();
-    for (const [label, value] of [
-        [s.downloaded, (report.downloaded || []).length],
-        [s.uploaded, (report.uploaded || []).length],
-        [s.conflicts, (report.conflicts || []).length],
-        [s.errors, (report.errors || []).length],
-    ]) {
-        const chip = el("span", "count-chip", `${label}: ${value}`);
-        chip.classList.toggle("warn", label === s.errors && value > 0);
-        chip.classList.toggle("muted", value === 0);
-        els.reportCounts.appendChild(chip);
-    }
-
-    els.reportErrors.replaceChildren();
-    for (const error of report.errors || []) {
-        const line = document.createElement("div");
-        line.className = "report-error";
-        line.textContent = `${error.filename || error.path || "—"} — ${error.message}`;
-        els.reportErrors.appendChild(line);
-    }
-    if ((report.conflicts || []).length > 0) {
-        const hint = document.createElement("div");
-        hint.className = "report-conflict-hint";
-        hint.textContent = s.conflictHint;
-        els.reportErrors.appendChild(hint);
-    }
-    for (const conflict of report.conflicts || []) {
-        const line = document.createElement("div");
-        line.className = "report-error";
-        line.textContent = fmt(s.conflictDetail, {
-            filename: conflict.local?.filename || conflict.remote?.filename || "—",
-            remote: conflict.remote?.versionCount ?? 1,
-            remoteSize: formatBytes(conflict.remote?.size || 0),
-            localSize: formatBytes(conflict.local?.size || 0),
-        });
-        els.reportErrors.appendChild(line);
-    }
-
-    els.reportWarnings.replaceChildren();
-    const skipped = report.skippedChanged || [];
-    const warnings = [
-        ...(report.warnings || []),
-        ...(skipped.length
-            ? [{ message: fmt(s.reportSkippedChanged, { n: skipped.length, files: skipped.slice(0, 5).join(", ") }) }]
-            : []),
+    const chips = [
+        [s.chipDownloaded, report.downloaded?.length],
+        [s.chipUploaded, report.uploaded?.length],
+        [s.chipRaw, report.uploadedRaw?.length],
+        [s.chipTrashed, report.trashedLocal?.length],
+        [s.chipDeletedRemote, report.deletedRemote?.length],
+        [s.chipResolved, report.remoteDeletedResolved],
+        [s.chipRated, report.ratingsResult?.rated],
+        [s.chipCreated, report.createdGalleries?.length],
+        [s.chipConflicts, report.conflicts?.length],
     ];
-    if (warnings.length === 0) {
-        hide(els.reportWarnings);
-    } else {
-        show(els.reportWarnings);
-        for (const warning of warnings) {
-            const line = document.createElement("div");
-            line.className = "report-warning";
-            line.textContent = warningText(warning);
-            els.reportWarnings.appendChild(line);
+    els.reportCounts.replaceChildren(
+        ...chips
+            .filter(([, n]) => n > 0)
+            .map(([label, n]) => el("span", "count-chip", fmt(label, { n }))),
+    );
+    if (issues > 0 && !failed) {
+        els.reportCounts.appendChild(el("span", "count-chip warn", fmt(s.chipNotDone, { n: issues })));
+    }
+    els.reportCounts.classList.toggle("hidden", els.reportCounts.childElementCount === 0);
+
+    const lines = [];
+    const add = (text, cls = "report-file") => lines.push(el("div", cls, text));
+    if (failed) {
+        for (const error of report.errors || []) {
+            add(error.message || String(error), "report-error");
         }
     }
-
-    els.reportFiles.replaceChildren();
-    const fileLines = [];
-    for (const item of report.trashedLocal || []) {
-        fileLines.push(`${s.deletionLocalDelete}: ${item.filename}`);
+    for (const warning of report.warnings || []) add(warningText(warning), "report-warning");
+    if ((report.conflicts || []).length > 0) add(s.conflictHint, "report-warning");
+    for (const conflict of report.conflicts || []) {
+        add(
+            fmt(s.conflictDetail, {
+                filename: conflict.local?.filename || conflict.remote?.filename || "—",
+                remote: conflict.remote?.versionCount ?? 1,
+                remoteSize: formatBytes(conflict.remote?.size || 0),
+                localSize: formatBytes(conflict.local?.size || 0),
+            }),
+            "report-warning",
+        );
     }
-    for (const item of report.deletedRemote || []) {
-        fileLines.push(`${s.reportDeletedRemote}: ${item}`);
-    }
+    for (const item of report.trashedLocal || []) add(`${s.deletionLocalDelete}: ${item.filename}`);
+    for (const item of report.deletedRemote || []) add(`${s.reportDeletedRemote}: ${item}`);
     for (const item of report.uploadedRaw || []) {
-        fileLines.push(`${s.uploadedFiles}: ${item.filename} — ${s.rawEarlierVersion}`);
+        add(`${s.uploadedFiles}: ${item.filename} — ${s.rawEarlierVersion}`);
     }
     for (const item of report.uploaded || []) {
         const version = item.versionNumber ? ` (v${item.versionNumber})` : "";
-        const reason =
-            item.reason === "modified" ? s.localModifiedReason : s.localNewReason;
-        fileLines.push(
-            `${s.uploadedFiles}: ${item.filename}${version} — ${reason}`,
-        );
+        const reason = item.reason === "modified" ? s.localModifiedReason : s.localNewReason;
+        add(`${s.uploadedFiles}: ${item.filename}${version} — ${reason}`);
     }
-    for (const item of report.downloaded || []) {
-        fileLines.push(`${s.downloadedFiles}: ${item.filename}`);
-    }
-    if (report.ratingsResult?.rated) {
-        fileLines.push(fmt(s.ratingsResult, { n: report.ratingsResult.rated }));
-    }
-    const createdGalleries = report.createdGalleries || [];
-    if (fileLines.length === 0 && createdGalleries.length === 0) {
-        hide(els.reportFiles);
-    } else {
-        show(els.reportFiles);
-        for (const text of fileLines) {
-            const line = document.createElement("div");
-            line.className = "report-file";
-            line.textContent = text;
-            els.reportFiles.appendChild(line);
-        }
-    }
+    for (const item of report.downloaded || []) add(`${s.downloadedFiles}: ${item.filename}`);
+    if (report.ratingsResult?.rated) add(fmt(s.ratingsResult, { n: report.ratingsResult.rated }));
+    els.reportFiles.replaceChildren(...lines);
+    // A failure is short and is the whole point of the card: keep it open.
+    els.reportFilesWrap.classList.toggle("hidden", lines.length === 0);
+    els.reportFilesWrap.open = failed;
+    els.reportFilesToggle.textContent = fmt(s.showFiles, { n: lines.length });
 
     const rawKept = report.rawKeptLocal || [];
     els.reportRaw.textContent = rawKept.length ? fmt(s.rawKeptLocal, { n: rawKept.length }) : "";
@@ -1455,16 +1529,278 @@ function renderReport() {
     } else {
         show(els.reportIgnored);
         const parts = [];
-        if (ignoredLocal.length > 0) {
-            parts.push(fmt(s.ignoredLocal, { n: ignoredLocal.length }));
-        }
-        if (ignoredRemote.length > 0) {
-            parts.push(fmt(s.ignoredRemote, { n: ignoredRemote.length }));
-        }
+        if (ignoredLocal.length > 0) parts.push(fmt(s.ignoredLocal, { n: ignoredLocal.length }));
+        if (ignoredRemote.length > 0) parts.push(fmt(s.ignoredRemote, { n: ignoredRemote.length }));
         els.reportIgnoredText.textContent = parts.join(" · ");
         els.btnIncludeIgnored.textContent = s.includeIgnored;
     }
+}
 
+/* Notices
+ *
+ * Everything that asks the photographer to act is a notice: one component
+ * with its buttons, shown in two fixed places — above the tabs of the
+ * gallery it is about, and on the home page under "Needs your attention".
+ * Dialogs are kept for confirming something irreversible that was just
+ * pressed (delete in Picstome, unlink, log out).
+ */
+
+/** A notice element. Its buttons carry `data-action` and `data-gallery-id`. */
+function noticeView(notice) {
+    const card = el("div", `notice ${notice.tone}${notice.compact ? " compact" : ""}`);
+    const badge = el("span", "notice-icon");
+    if (notice.cover) {
+        const img = el("img", "notice-cover");
+        img.src = notice.cover;
+        img.alt = "";
+        badge.classList.add("has-cover");
+        badge.appendChild(img);
+    } else if (notice.initial) {
+        badge.classList.add("has-initial");
+        badge.textContent = notice.initial;
+    } else {
+        badge.appendChild(icon(notice.icon || "alert"));
+    }
+    const body = el("div", "notice-body");
+    body.appendChild(el("strong", "notice-title", notice.title));
+    if (notice.text) body.appendChild(el("p", "notice-text", notice.text));
+    const actions = el("div", "notice-actions");
+    for (const action of notice.actions || []) {
+        const button = el("button", action.kind || "secondary", action.label);
+        button.type = "button";
+        button.dataset.action = action.action;
+        if (notice.galleryId) button.dataset.galleryId = notice.galleryId;
+        button.disabled = Boolean(action.disabled);
+        actions.appendChild(button);
+    }
+    card.append(badge, body, actions);
+    return card;
+}
+
+/** "IMG_1.jpg, IMG_2.jpg and 3 more" — never a wall of names. */
+function fileList(names, max = 3) {
+    const list = (names || []).map(String);
+    if (list.length <= max) return list.join(", ");
+    const more = state.lang === "es" ? `y ${list.length - max} más` : `and ${list.length - max} more`;
+    return `${list.slice(0, max).join(", ")} ${more}`;
+}
+
+/** The notices of one gallery, most urgent first. */
+function galleryNotices(gallery, s) {
+    const id = gallery.galleryId;
+    const busy = state.syncBusy;
+    const notices = [];
+    if (state.goneGalleries.has(id)) {
+        notices.push({
+            tone: "warn",
+            icon: "cloud-off",
+            title: s.noticeGoneTitle,
+            text: s.noticeGoneText,
+            actions: [{ action: "unlink", label: s.actionUnlink, disabled: busy }],
+        });
+        return notices;
+    }
+    if (!gallery.exists) {
+        notices.push({
+            tone: "warn",
+            icon: "folder",
+            title: s.noticeFolderTitle,
+            text: fmt(s.noticeFolderText, { path: gallery.localPath }),
+            actions: [{ action: "locate", label: s.actionLocate, kind: "primary", disabled: busy }],
+        });
+    }
+    const attention = gallery.attention;
+    if (attention?.error) {
+        notices.push({
+            tone: "error",
+            icon: "alert",
+            title: s.noticeErrorTitle,
+            text: String(attention.error),
+            actions: [
+                { action: "dismiss", label: s.actionDismiss, kind: "ghost" },
+                { action: "review", label: s.actionReviewAgain, disabled: busy || !gallery.exists },
+            ],
+        });
+    }
+    const failed = attention?.failed || [];
+    if (failed.length > 0) {
+        notices.push({
+            tone: "error",
+            icon: "alert",
+            title: fmt(s.noticeFailedTitle, { n: failed.length }),
+            text: fmt(s.noticeFailedText, { n: failed.length, files: fileList(failed) }),
+            actions: [
+                { action: "dismiss", label: s.actionDismiss, kind: "ghost" },
+                { action: "review", label: s.actionReviewAgain, disabled: busy || !gallery.exists },
+            ],
+        });
+    }
+    const changed = attention?.changed || [];
+    if (changed.length > 0) {
+        notices.push({
+            tone: "warn",
+            icon: "pencil",
+            title: fmt(s.noticeChangedTitle, { n: changed.length }),
+            text: fmt(s.noticeChangedText, { files: fileList(changed) }),
+            actions: [
+                { action: "dismiss", label: s.actionDismiss, kind: "ghost" },
+                { action: "review", label: s.actionReviewAgain, disabled: busy || !gallery.exists },
+            ],
+        });
+    }
+    const edited = state.editedProposals[id] || [];
+    if (edited.length > 0) {
+        notices.push({
+            tone: "info",
+            icon: "folder",
+            title: s.editedFolderPromptTitle,
+            text: editedProposalText(edited, s),
+            actions: [
+                { action: "edited-later", label: s.actionNotNow, kind: "ghost" },
+                { action: "edited-create", label: s.editedFolderCreateUpload, kind: "primary", disabled: busy },
+            ],
+        });
+    }
+    return notices.map((notice) => ({ ...notice, galleryId: id }));
+}
+
+/** Strongest tone of a gallery's notices, for its dot in the sidebar. */
+function galleryTone(gallery) {
+    const s = state.strings;
+    if (!s) return null;
+    const tones = galleryNotices(gallery, s).map((notice) => notice.tone);
+    return ["error", "warn", "info"].find((tone) => tones.includes(tone)) || null;
+}
+
+/**
+ * Home: one line per gallery that needs something, plus a newer app version.
+ * The button does the gallery's most urgent action, or opens it.
+ */
+function homeNotices(s) {
+    const notices = [];
+    for (const gallery of sortedGalleries()) {
+        const own = galleryNotices(gallery, s);
+        if (own.length === 0) continue;
+        const parts = [];
+        if (state.goneGalleries.has(gallery.galleryId)) parts.push(s.noticeGoneTitle);
+        else if (!gallery.exists) parts.push(s.noticeFolderShort);
+        const attention = gallery.attention;
+        if (attention?.error) parts.push(s.noticeErrorTitle);
+        if (attention?.failed?.length) parts.push(fmt(s.attentionFailed, { n: attention.failed.length }));
+        if (attention?.changed?.length) parts.push(fmt(s.attentionChanged, { n: attention.changed.length }));
+        if (state.editedProposals[gallery.galleryId]?.length) parts.push(s.editedFolderPromptTitle);
+        const tone = ["error", "warn", "info"].find((t) => own.some((n) => n.tone === t));
+        const actions = [{ action: "open", label: s.actionOpen }];
+        if (!gallery.exists && !state.goneGalleries.has(gallery.galleryId)) {
+            actions.push({ action: "locate", label: s.actionLocate, kind: "primary", disabled: state.syncBusy });
+        }
+        notices.push({
+            tone,
+            compact: true,
+            galleryId: gallery.galleryId,
+            cover: state.covers[gallery.galleryId],
+            initial: state.covers[gallery.galleryId] ? null : initial(gallery.name),
+            title: gallery.name,
+            text: parts.join(" · "),
+            actions,
+        });
+    }
+    const update = pendingUpdate();
+    if (update) notices.push(updateNotice(update, s));
+    return notices;
+}
+
+/** The newer version, unless the photographer said "Not now" to it. */
+function pendingUpdate() {
+    const update = state.update;
+    if (!update?.available || !update.url) return null;
+    if (state.updateDismissed === update.latestVersion) return null;
+    return update;
+}
+
+function updateNotice(update, s) {
+    return {
+        tone: "info",
+        compact: true,
+        icon: "info",
+        title: fmt(s.noticeUpdateTitle, { latest: update.latestVersion || "?" }),
+        text: fmt(s.noticeUpdateText, {
+            current: update.currentVersion || state.config.appVersion || "?",
+        }),
+        actions: [
+            { action: "update-later", label: s.actionNotNow, kind: "ghost" },
+            { action: "update", label: s.actionDownload },
+        ],
+    };
+}
+
+/** Account chip dot and menu item when a newer version is out. */
+function renderUpdate() {
+    const s = state.strings;
+    if (!s) return;
+    const update = state.update?.available && state.update.url ? state.update : null;
+    els.accountDot.classList.toggle("hidden", !pendingUpdate());
+    els.btnUpdateApp.classList.toggle("hidden", !update);
+    if (update) setLabel(els.btnUpdateApp, fmt(s.updateMenuItem, { latest: update.latestVersion || "?" }));
+}
+
+/** Run a notice button. */
+async function runNoticeAction(action, galleryId) {
+    switch (action) {
+        case "open":
+            await openGallery(galleryId);
+            break;
+        case "locate":
+            await locateGallery(galleryId);
+            break;
+        case "unlink":
+            if (galleryId !== state.currentGalleryId) await openGallery(galleryId);
+            els.btnUnlink.click();
+            break;
+        case "review":
+            if (galleryId !== state.currentGalleryId) await openGallery(galleryId);
+            await reviewCurrent();
+            break;
+        case "dismiss":
+            await dismissAttention(galleryId);
+            break;
+        case "edited-create":
+            await createEditedGalleries(galleryId);
+            break;
+        case "edited-later":
+            delete state.editedProposals[galleryId];
+            renderAll();
+            break;
+        case "update":
+            if (state.update?.url) await invoke("open_update_page", { url: state.update.url });
+            break;
+        case "update-later":
+            state.updateDismissed = state.update?.latestVersion || null;
+            renderAll();
+            break;
+        default:
+            break;
+    }
+}
+
+/** Hide a gallery's "last apply" notices; the history keeps the outcome. */
+async function dismissAttention(galleryId) {
+    try {
+        await invoke("dismiss_attention", { galleryId });
+    } catch {
+        return;
+    }
+    await refreshState();
+    if (galleryId === state.currentGalleryId) refreshLog();
+}
+
+/** A short message at the bottom that fades out: an echo, never the only way to learn something. */
+let toastTimer = null;
+function showToast(text) {
+    els.toast.textContent = text;
+    show(els.toast);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => hide(els.toast), 4000);
 }
 
 function ratingTargetText() {
@@ -1653,30 +1989,64 @@ function logEntryView(entry, s) {
     return { head: `${at} · ${parts.join(" · ")}`, lines };
 }
 
-function renderLog() {
+/** Title and icon of a history entry. */
+function historyKind(entry, s) {
+    switch (entry.kind) {
+        case "sync_error":
+            return { title: s.syncFailed, icon: "alert", bad: true };
+        case "rating":
+            return { title: s.historyRating, icon: "star", bad: false };
+        case "deletion":
+            return { title: s.historyDeletion, icon: "unlink", bad: false };
+        default:
+            return {
+                title: s.historyApplied,
+                icon: "check",
+                bad: (entry.errors || []).length > 0 || (entry.skippedChanged || []).length > 0,
+            };
+    }
+}
+
+/**
+ * History tab: every apply, rating and deletion of the gallery as a timeline,
+ * newest first. Each entry folds its file list away.
+ */
+function renderHistory() {
     const s = state.strings;
     if (!s) return;
-    if (!state.currentGalleryId) {
-        hide(els.syncLog);
+    const entries = state.syncLog.filter((entry) => entry.kind !== "dismissed");
+    els.historyCount.textContent = entries.length ? String(entries.length) : "";
+    const visible = Boolean(state.currentGalleryId) && state.tab === "history";
+    els.history.classList.toggle("hidden", !visible);
+    if (!visible) return;
+    els.btnClearLog.classList.toggle("hidden", entries.length === 0);
+    if (entries.length === 0) {
+        els.historyEntries.replaceChildren(el("div", "log-empty", s.noActivity));
         return;
     }
-    show(els.syncLog);
-    els.syncLogCount.textContent = String(state.syncLog.length);
-    els.syncLogEntries.replaceChildren();
-
-    if (state.syncLog.length === 0) {
-        els.syncLogEntries.appendChild(el("div", "log-empty", s.noActivity));
-        return;
-    }
-
-    for (const entry of state.syncLog) {
-        const view = logEntryView(entry, s);
-        const card = el("div", "log-entry");
-        const body = el("div", "log-entry-body");
-        for (const line of view.lines) body.appendChild(el("div", line.cls, line.text));
-        card.append(el("div", "log-entry-head", view.head), body);
-        els.syncLogEntries.appendChild(card);
-    }
+    els.historyEntries.replaceChildren(
+        ...entries.map((entry) => {
+            const view = logEntryView(entry, s);
+            const kind = historyKind(entry, s);
+            const item = el("div", `timeline-item${kind.bad ? " bad" : ""}`);
+            item.appendChild(el("p", "timeline-when", formatDate(entry.at)));
+            const card = el(view.lines.length ? "details" : "div", "timeline-card");
+            const head = el(view.lines.length ? "summary" : "div", "timeline-head");
+            head.append(
+                icon(kind.icon),
+                el("strong", "", kind.title),
+                el("span", "timeline-summary", view.head.split(" · ").slice(1).join(" · ")),
+            );
+            card.appendChild(head);
+            if (view.lines.length) {
+                const body = el("div", "log-entry-body");
+                for (const line of view.lines) body.appendChild(el("div", line.cls, line.text));
+                card.appendChild(body);
+            }
+            item.appendChild(card);
+            return item;
+        }),
+    );
 }
 
 async function clearLog() {
@@ -1685,7 +2055,7 @@ async function clearLog() {
     try {
         await invoke("clear_sync_log", { galleryId });
         state.syncLog = [];
-        renderLog();
+        renderHistory();
     } catch {
         // Keep the existing log visible if the file cannot be cleared.
     }
@@ -1695,7 +2065,7 @@ async function refreshLog() {
     const galleryId = state.currentGalleryId;
     if (!galleryId) {
         state.syncLog = [];
-        renderLog();
+        renderHistory();
         return;
     }
     try {
@@ -1703,7 +2073,7 @@ async function refreshLog() {
     } catch {
         state.syncLog = [];
     }
-    renderLog();
+    renderHistory();
 }
 
 /**
@@ -1780,13 +2150,13 @@ function renderAll() {
     renderGalleryList();
     renderMain();
     renderProgress();
-    renderSyncModal();
     renderReport();
     renderRating();
     renderFavorites();
     renderReview();
     renderConfirm();
-    renderLog();
+    renderHistory();
+    renderUpdate();
 }
 
 function setState(next) {
@@ -1828,7 +2198,7 @@ function setState(next) {
         refreshLog();
     } else {
         state.syncLog = [];
-        renderLog();
+        renderHistory();
     }
 }
 
@@ -1992,24 +2362,10 @@ function isUnknownGalleryError(err) {
     );
 }
 
+/** The gallery is gone from Picstome: say so in its notice (nothing is deleted). */
 async function handleUnknownGallery(gallery) {
-    const s = state.strings;
-    const remove = await askConfirm({
-        title: s.galleryMissingTitle,
-        message: fmt(s.galleryMissingMessage, {
-            name: gallery.name || gallery.galleryId,
-        }),
-        confirmLabel: s.galleryMissingRemove,
-        danger: false,
-    });
-    if (remove) {
-        await invoke("unlink_gallery", { galleryId: gallery.galleryId });
-        if (state.currentGalleryId === gallery.galleryId) {
-            state.currentGalleryId = null;
-        }
-        state.report = null;
-        state.syncLog = [];
-    }
+    state.goneGalleries.add(gallery.galleryId);
+    state.report = null;
     await refreshState();
     renderAll();
 }
@@ -2032,6 +2388,7 @@ function beginSync(galleryId, name, mode = "review") {
     state.syncBusy = true;
     state.progress = { phase: "manifest", done: 0, total: 1 };
     state.report = null;
+    if (galleryId === state.currentGalleryId) state.tab = "changes";
     renderAll();
 }
 
@@ -2050,7 +2407,7 @@ async function handleSyncError(err, gallery) {
         await handleUnknownGallery(gallery);
         return true;
     }
-    state.report = syncErrorReport(err);
+    state.report = syncErrorReport(err, gallery.galleryId);
     return false;
 }
 
@@ -2439,10 +2796,17 @@ function renderEditedResult(s) {
 function renderReview() {
     const s = state.strings;
     const review = state.review;
-    const visible = Boolean(s && review && review.galleryId === state.currentGalleryId && !state.syncBusy);
+    const visible = Boolean(
+        s &&
+            review &&
+            review.galleryId === state.currentGalleryId &&
+            state.tab === "changes" &&
+            !(state.syncBusy && state.syncTarget?.galleryId === review.galleryId),
+    );
     els.review.classList.toggle("hidden", !visible);
     els.reviewBar.classList.toggle("hidden", !visible);
     if (!visible) return;
+    renderSteps(els.reviewSteps, 1);
 
     const plan = review.plan;
     els.reviewTitle.textContent = s.reviewTitle;
@@ -2499,48 +2863,46 @@ function showPlan(galleryId, plan) {
     state.editedResult = null;
 }
 
-/**
- * One question for edited subfolders: create the gallery and upload its
- * photos. After "Create and upload" there are no more prompts; the new
- * gallery is synced in the same operation.
- */
-async function offerEditedGallery(galleryId, plan) {
-    const proposals = plan?.editedFolders || [];
-    if (proposals.length === 0 || state.syncBusy) return;
-
+/** "We found the folder … with 12 photos…" for one or several edited folders. */
+function editedProposalText(proposals, s) {
     const first = proposals[0];
-    const one = proposals.length === 1;
-    const message = one
-        ? fmt(
-              first.photoshootId != null
-                  ? state.strings.editedFolderPrompt
-                  : state.strings.editedFolderPromptNoPhotoshoot,
-              {
-                  folder: first.folder,
-                  n: first.photoCount,
-                  name: first.galleryName,
-              },
-          )
-        : fmt(state.strings.editedFoldersPrompt, {
-              n: proposals.length,
-              names: proposals.map((item) => item.galleryName).join(", "),
-          });
-    const confirmed = await askConfirm({
-        kind: "edited_gallery",
-        title: state.strings.editedFolderPromptTitle,
-        message,
-        confirmLabel: state.strings.editedFolderCreateUpload,
-        danger: false,
+    if (proposals.length === 1) {
+        return fmt(
+            first.photoshootId != null ? s.editedFolderPrompt : s.editedFolderPromptNoPhotoshoot,
+            { folder: first.folder, n: first.photoCount, name: first.galleryName },
+        );
+    }
+    return fmt(s.editedFoldersPrompt, {
+        n: proposals.length,
+        names: proposals.map((item) => item.galleryName).join(", "),
     });
-    if (!confirmed) return;
+}
 
-    beginSync(galleryId, plan.name, "edited");
+/** Remember the edited subfolders a review found; they show as a notice. */
+function offerEditedGallery(galleryId, plan) {
+    const proposals = plan?.editedFolders || [];
+    if (proposals.length > 0) state.editedProposals[galleryId] = proposals;
+    else delete state.editedProposals[galleryId];
+    renderAll();
+}
+
+/**
+ * Create the galleries for the edited subfolders and upload their photos, in
+ * one operation, from the notice's button.
+ */
+async function createEditedGalleries(galleryId) {
+    const proposals = state.editedProposals[galleryId] || [];
+    if (proposals.length === 0 || state.syncBusy) return;
+    if (galleryId !== state.currentGalleryId) await openGallery(galleryId);
+    const gallery = currentGallery();
+    beginSync(galleryId, gallery?.name, "edited");
     try {
         const result = await invoke("create_edited_gallery", {
             galleryId,
             folders: proposals.map((item) => item.relativePath),
         });
         state.editedResult = result;
+        delete state.editedProposals[galleryId];
     } catch (err) {
         state.editedResult = {
             created: [],
@@ -2577,7 +2939,7 @@ async function reviewCurrent() {
         if (await handleSyncError(err, gallery)) return;
     }
     renderAll();
-    if (plan) await offerEditedGallery(gallery.galleryId, plan);
+    if (plan) offerEditedGallery(gallery.galleryId, plan);
 }
 
 /**
@@ -2602,11 +2964,12 @@ async function linkAndReview(galleryId, name) {
         return;
     }
     state.currentGalleryId = galleryId;
+    state.tab = "changes";
     await refreshState();
     if (result?.plan) showPlan(galleryId, result.plan);
     renderAll();
     refreshLog();
-    if (result?.plan) await offerEditedGallery(galleryId, result.plan);
+    if (result?.plan) offerEditedGallery(galleryId, result.plan);
 }
 
 /** The backend selection for the choices of a review. */
@@ -2669,16 +3032,31 @@ async function applyReview() {
             },
         });
         state.review = null;
-        state.report = { ...applied.report, ratingsResult: applied.ratings || null };
+        state.report = {
+            ...applied.report,
+            galleryId: review.galleryId,
+            ratingsResult: applied.ratings || null,
+        };
     } catch (err) {
         state.review = null;
-        state.report = syncErrorReport(err);
+        state.report = syncErrorReport(err, review.galleryId);
     } finally {
         endSync();
         await refreshState();
         renderAll();
+        if (review.galleryId === state.currentGalleryId) refreshLog();
     }
-    if (applied) refreshCoverAfterSync(review.galleryId);
+    if (applied) {
+        refreshCoverAfterSync(review.galleryId);
+        const moved = reportMoved(state.report);
+        const issues = reportIssues(state.report);
+        const s = state.strings;
+        showToast(
+            [moved ? fmt(s.toastApplied, { n: moved }) : s.inSync, issues ? fmt(s.toastIssues, { n: issues }) : ""]
+                .filter(Boolean)
+                .join(" · "),
+        );
+    }
 }
 
 /** Forget the pending review. */
@@ -2704,7 +3082,7 @@ async function chooseRawInReview(mode) {
         await invoke("set_gallery_raw_mode", { galleryId: review.galleryId, mode });
         await refreshState();
     } catch (err) {
-        state.report = syncErrorReport(err);
+        state.report = syncErrorReport(err, review.galleryId);
         renderAll();
         return;
     }
@@ -2756,16 +3134,19 @@ async function applyRating() {
 }
 
 /** Point a gallery whose folder went missing at its new location. */
-async function locateCurrent() {
-    const gallery = currentGallery();
-    if (!gallery || state.syncBusy) return;
+async function locateGallery(galleryId) {
+    if (!galleryId || state.syncBusy) return;
     try {
-        const result = await invoke("locate_gallery", { galleryId: gallery.galleryId });
+        const result = await invoke("locate_gallery", { galleryId });
         if (result?.ok) await refreshState();
     } catch (err) {
-        state.report = syncErrorReport(err);
+        state.report = syncErrorReport(err, galleryId);
         renderAll();
     }
+}
+
+function locateCurrent() {
+    return locateGallery(state.currentGalleryId);
 }
 
 async function connect() {
@@ -2812,18 +3193,15 @@ async function checkForUpdates({ manual = false } = {}) {
             status(fmt(s.upToDate, { current }));
             return;
         }
-        status("");
-        hide(els.infoModal);
-        const download = await askConfirm({
-            title: s.updateAvailableTitle,
-            message: fmt(s.updateAvailableMessage, {
-                current,
-                latest: update.latestVersion || "?",
-            }),
-            confirmLabel: s.updateDownload,
-            danger: false,
-        });
-        if (download) await invoke("open_update_page", { url: update.url });
+        state.update = update;
+        if (manual) state.updateDismissed = null;
+        status(
+            `${fmt(s.noticeUpdateTitle, { latest: update.latestVersion || "?" })}. ${fmt(
+                s.noticeUpdateText,
+                { current },
+            )}`,
+        );
+        renderAll();
     } catch (err) {
         // The automatic check is best-effort and must never block startup.
         status(fmt(s.updateCheckFailed, { error: err?.message || String(err) }));
@@ -2841,14 +3219,17 @@ async function checkForUpdates({ manual = false } = {}) {
 /**
  * Show a linked gallery and check, with a single `stat`, that its folder is
  * still there. The folder may have been moved, renamed, deleted or be on an
- * unplugged drive since the app started; the photographer then chooses to
- * locate it or unlink the gallery.
+ * unplugged drive since the app started; its notice then offers to locate it.
  */
 async function openGallery(galleryId) {
-    if (state.review && state.review.galleryId !== galleryId) discardReview();
+    // A review being applied is not "pending" any more: leave it alone.
+    const applying = state.syncBusy && state.syncTarget?.galleryId === state.review?.galleryId;
+    if (state.review && state.review.galleryId !== galleryId && !applying) discardReview();
+    if (state.currentGalleryId !== galleryId) state.tab = "changes";
     state.currentGalleryId = galleryId;
-    state.report = null;
+    if (reportGalleryId(state.report) !== galleryId) state.report = null;
     state.editedResult = null;
+    closeGalleryMenu();
     renderAll();
     refreshLog();
 
@@ -2864,24 +3245,14 @@ async function openGallery(galleryId) {
         gallery.exists = exists;
         renderAll();
     }
-    if (exists) return;
-
-    const s = state.strings;
-    const choice = await askChoice({
-        title: s.folderGoneTitle,
-        message: fmt(s.folderGoneMessage, { name: gallery.name, path: gallery.localPath }),
-        confirmLabel: s.folderGoneLocate,
-        altLabel: s.folderGoneUnlink,
-        danger: false,
-    });
-    if (choice === "confirm") await locateCurrent();
-    if (choice === "alt") await unlinkGallery(galleryId);
 }
 
 /** Remove the link to a gallery (its local files stay where they are). */
 async function unlinkGallery(galleryId) {
     await invoke("unlink_gallery", { galleryId });
     if (state.currentGalleryId === galleryId) state.currentGalleryId = null;
+    state.goneGalleries.delete(galleryId);
+    delete state.editedProposals[galleryId];
     state.report = null;
     state.coversKey = null;
     await refreshState();
@@ -2936,7 +3307,6 @@ async function init() {
         }
         state.progress = progress;
         renderProgress();
-        renderSyncModal();
     });
 
     await invoke("frontend_ready");
@@ -2986,7 +3356,52 @@ els.galleryList.addEventListener("dblclick", (event) => {
     reviewCurrent();
 });
 
-els.btnSync.addEventListener("click", reviewCurrent);
+// The primary button is the next step: locate a missing folder, else review.
+els.btnSync.addEventListener("click", () => {
+    const gallery = currentGallery();
+    if (gallery && !gallery.exists) locateCurrent();
+    else reviewCurrent();
+});
+
+for (const tab of [els.tabChanges, els.tabHistory]) {
+    tab.addEventListener("click", () => {
+        state.tab = tab.dataset.tab;
+        renderAll();
+        if (state.tab === "history") refreshLog();
+    });
+}
+
+// Notice buttons, in the gallery and on the home page.
+for (const container of [els.notices, els.homeAttention]) {
+    container.addEventListener("click", (event) => {
+        const button = event.target.closest("button[data-action]");
+        if (!button || button.disabled) return;
+        runNoticeAction(button.dataset.action, button.dataset.galleryId);
+    });
+}
+
+/* Gallery menu: folder, RAW and unlink, away from the main action. */
+function closeGalleryMenu() {
+    hide(els.galleryMenu);
+    els.btnGalleryMenu.setAttribute("aria-expanded", "false");
+}
+
+els.btnGalleryMenu.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const open = els.galleryMenu.classList.contains("hidden");
+    els.galleryMenu.classList.toggle("hidden", !open);
+    els.btnGalleryMenu.setAttribute("aria-expanded", String(open));
+});
+els.galleryMenu.addEventListener("click", (event) => {
+    if (event.target.closest("button")) closeGalleryMenu();
+});
+els.btnMenuOpenFolder.addEventListener("click", () => els.detailPath.click());
+els.btnMenuRaw.addEventListener("click", () => els.detailRawMode.click());
+
+els.btnUpdateApp.addEventListener("click", () => {
+    closeAccountMenu();
+    runNoticeAction("update");
+});
 els.btnFavoritesList.addEventListener("click", openFavoritesList);
 els.favoritesFilter.addEventListener("input", () => {
     state.favorites.query = els.favoritesFilter.value;
@@ -3099,9 +3514,10 @@ els.btnLogout.addEventListener("click", async () => {
     await refreshState();
 });
 
-// Any click outside the account menu closes it.
+// Any click outside a menu closes it.
 document.addEventListener("click", (event) => {
     if (!event.target.closest(".account-wrap")) closeAccountMenu();
+    if (!event.target.closest(".gallery-menu-wrap")) closeGalleryMenu();
 });
 
 els.detailRawMode.addEventListener("click", async () => {
@@ -3233,17 +3649,9 @@ els.btnRatingFolder.addEventListener("click", async () => {
 
 els.btnIncludeIgnored.addEventListener("click", async () => {
     if (!state.currentGalleryId) return;
-    const s = state.strings;
     const local = state.report?.ignoredLocal?.length || 0;
     const remote = state.report?.ignoredRemote?.length || 0;
     if (local === 0 && remote === 0) return;
-    const confirmed = await askConfirm({
-        title: s.includeIgnoredTitle,
-        message: fmt(s.includeIgnoredMessage, { local, remote }),
-        confirmLabel: s.includeIgnoredAction,
-        danger: false,
-    });
-    if (!confirmed) return;
     try {
         await invoke("clear_sync_ignores", {
             galleryId: state.currentGalleryId,
@@ -3350,6 +3758,10 @@ document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     if (!els.accountMenu.classList.contains("hidden")) {
         closeAccountMenu();
+        return;
+    }
+    if (!els.galleryMenu.classList.contains("hidden")) {
+        closeGalleryMenu();
         return;
     }
     // Close only the topmost dialog, like every desktop app does.

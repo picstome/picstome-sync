@@ -26,6 +26,19 @@ gallery (or more than 50) in Picstome needs the number typed to confirm.
 There is no folder watcher or background sync: the app only acts when asked.
 A `picstome://sync` link from the web opens the review, never applies it.
 
+**One place for what needs you.** Anything that asks for an action is a
+notice with its own button, shown above the tabs of the gallery it concerns
+and on the home page under «Needs your attention»: a missing folder (locate
+it), photos that failed or changed after the review (review again or
+dismiss), edited subfolders (create the gallery), a gallery deleted in
+Picstome (unlink) and a newer version of the app. A dot on the gallery in the
+sidebar says the same at a glance: coral when something failed, amber when
+something of yours is missing, green when something is waiting. Progress and
+the result of an apply stay in the gallery's «Changes» tab, so other
+galleries can be browsed meanwhile, and every apply is kept in its «History»
+tab. Dialogs are only for confirming something irreversible you just
+pressed: deleting in Picstome, unlinking, logging out.
+
 - Syncs one local folder with one Picstome gallery.
 - On the first sync of a folder that already contains photos, previews what
   exists only on disk and what exists only in Picstome. You choose whether to

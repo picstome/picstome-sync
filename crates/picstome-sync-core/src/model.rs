@@ -674,6 +674,11 @@ pub struct GalleryView {
     pub exists: bool,
     pub photo_count: u64,
     pub local_bytes: u64,
+    /// What the last apply left undone (failed or skipped files), until the
+    /// next apply succeeds or the photographer dismisses it. Shown on the home
+    /// page under "Needs your attention".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attention: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -75,6 +75,11 @@
                 <circle cx="12" cy="12" r="10" />
                 <path d="M12 16v-4M12 8h.01" />
             </symbol>
+            <symbol id="i-more" viewBox="0 0 24 24">
+                <circle cx="5" cy="12" r="1.3" />
+                <circle cx="12" cy="12" r="1.3" />
+                <circle cx="19" cy="12" r="1.3" />
+            </symbol>
             <symbol id="i-chevron" viewBox="0 0 24 24">
                 <path d="m9 18 6-6-6-6" />
             </symbol>
@@ -190,10 +195,50 @@
                             <svg class="icon" aria-hidden="true"><use href="#i-sync" /></svg>
                             <span class="label">Sync</span>
                         </button>
+                        <!-- Folder, RAW and unlink live here, away from the main action. -->
+                        <div class="gallery-menu-wrap">
+                            <button
+                                type="button"
+                                class="secondary icon-only"
+                                id="btnGalleryMenu"
+                                aria-haspopup="menu"
+                                aria-expanded="false"
+                            >
+                                <svg class="icon" aria-hidden="true"><use href="#i-more" /></svg>
+                            </button>
+                            <div class="account-menu gallery-menu hidden" id="galleryMenu" role="menu">
+                                <button type="button" role="menuitem" id="btnMenuOpenFolder">
+                                    <svg class="icon" aria-hidden="true"><use href="#i-folder-open" /></svg>
+                                    <span class="label">Open folder</span>
+                                </button>
+                                <button type="button" role="menuitem" id="btnChangeFolder">
+                                    <svg class="icon" aria-hidden="true"><use href="#i-folder" /></svg>
+                                    <span class="label">Change folder…</span>
+                                </button>
+                                <button type="button" role="menuitem" id="btnMenuRaw">
+                                    <svg class="icon" aria-hidden="true"><use href="#i-pencil" /></svg>
+                                    <span class="label">RAW</span>
+                                </button>
+                                <span class="menu-separator"></span>
+                                <button type="button" role="menuitem" class="menu-danger" id="btnUnlink">
+                                    <svg class="icon" aria-hidden="true"><use href="#i-unlink" /></svg>
+                                    <span class="label">Unlink…</span>
+                                </button>
+                            </div>
+                        </div>
                     </div>
                 </header>
 
                 <section class="main-content">
+                    <!-- Everything that asks for an action about this gallery. -->
+                    <div class="notices hidden" id="notices"></div>
+                    <div class="tabs hidden" id="galleryTabs" role="tablist">
+                        <button type="button" role="tab" class="tab" id="tabChanges" data-tab="changes">Changes</button>
+                        <button type="button" role="tab" class="tab" id="tabHistory" data-tab="history">
+                            <span class="label">History</span>
+                            <span class="tab-count" id="historyCount"></span>
+                        </button>
+                    </div>
                     <div class="idle-card hidden" id="idleState">
                         <div class="idle-icon" aria-hidden="true">
                             <svg class="icon"><use href="#i-sync" /></svg>
@@ -206,6 +251,12 @@
                     </div>
 
                     <div class="home hidden" id="home">
+                        <section class="home-section hidden" id="homeAttentionSection">
+                            <div class="home-section-head">
+                                <h2 id="homeAttentionTitle">Needs your attention</h2>
+                            </div>
+                            <div class="notices" id="homeAttention"></div>
+                        </section>
                         <section class="home-section" id="homeSyncedSection">
                             <div class="home-section-head">
                                 <h2 id="homeSyncedTitle">Recently synced</h2>
@@ -249,6 +300,7 @@
                     </div>
 
                     <div class="progress-card hidden" id="progressWrap">
+                        <div class="steps" id="progressSteps"></div>
                         <div class="progress-head">
                             <span id="progressTitle">Syncing…</span>
                             <span class="progress-percent" id="progressPercent"
@@ -259,10 +311,12 @@
                             <span id="progressFill"></span>
                         </div>
                         <div class="progress-text" id="progressText"></div>
+                        <p class="hint progress-hint" id="progressHint"></p>
                     </div>
 
                     <!-- Review: everything a sync would do, nothing applied yet. -->
                     <section class="review hidden" id="review">
+                        <div class="steps" id="reviewSteps"></div>
                         <div class="review-head">
                             <h2 id="reviewTitle">Changes to review</h2>
                             <p class="hint" id="reviewHint"></p>
@@ -271,6 +325,7 @@
                     </section>
 
                     <div class="report hidden" id="report">
+                        <div class="steps" id="reportSteps"></div>
                         <div class="report-head">
                             <span class="report-title">
                                 <svg class="icon report-icon" id="reportIcon" aria-hidden="true">
@@ -281,9 +336,13 @@
                             <span class="subtle" id="reportTime"></span>
                         </div>
                         <div class="counts" id="reportCounts"></div>
-                        <div class="report-errors" id="reportErrors"></div>
-                        <div class="report-warnings" id="reportWarnings"></div>
-                        <div class="report-files" id="reportFiles"></div>
+                        <details class="report-files-wrap hidden" id="reportFilesWrap">
+                            <summary>
+                                <svg class="icon log-chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
+                                <span id="reportFilesToggle">Show files</span>
+                            </summary>
+                            <div class="report-files" id="reportFiles"></div>
+                        </details>
                         <p class="hint raw-note hidden" id="reportRaw"></p>
                         <div class="report-ignored hidden" id="reportIgnored">
                             <span id="reportIgnoredText"></span>
@@ -298,19 +357,14 @@
 
 </div>
 
-                    <details class="log-card hidden" id="syncLog">
-                        <summary>
-                            <svg class="icon log-chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
-                            <span id="syncLogTitle">Activity log</span>
-                            <span class="log-count" id="syncLogCount"></span>
-                        </summary>
-                        <div class="log-toolbar">
+                    <section class="history hidden" id="history" role="tabpanel">
+                        <div class="timeline" id="historyEntries"></div>
+                        <div class="history-toolbar">
                             <button class="ghost small" id="btnClearLog" type="button">
-                                Clear log
+                                Clear history
                             </button>
                         </div>
-                        <div class="log-entries" id="syncLogEntries"></div>
-                    </details>
+                    </section>
                 </section>
 
                 <div class="review-bar hidden" id="reviewBar">
@@ -345,6 +399,7 @@
                             aria-expanded="false"
                         >
                             <span class="account-avatar" id="accountInitial"></span>
+                            <span class="account-dot hidden" id="accountDot" aria-hidden="true"></span>
                             <span class="account-text">
                                 <span class="account-name" id="accountName"
                                     >Not connected</span
@@ -356,6 +411,10 @@
                             </svg>
                         </button>
                         <div class="account-menu hidden" id="accountMenu" role="menu">
+                            <button type="button" role="menuitem" class="menu-update hidden" id="btnUpdateApp">
+                                <svg class="icon" aria-hidden="true"><use href="#i-sync" /></svg>
+                                <span class="label">Update</span>
+                            </button>
                             <button type="button" role="menuitem" id="btnOpenProfile">
                                 <svg class="icon" aria-hidden="true"><use href="#i-external" /></svg>
                                 <span class="label">Open profile in Picstome</span>
@@ -381,16 +440,7 @@
                     </button>
                     <span class="env-badge hidden" id="envBadge"></span>
                 </div>
-                <div class="app-bar-right" id="mainFooter">
-                    <button type="button" class="footer-action" id="btnChangeFolder">
-                        <svg class="icon" aria-hidden="true"><use href="#i-folder-open" /></svg>
-                        <span class="label">Change folder…</span>
-                    </button>
-                    <button type="button" class="unlink-button" id="btnUnlink">
-                        <svg class="icon" aria-hidden="true"><use href="#i-unlink" /></svg>
-                        <span class="label">Unlink</span>
-                    </button>
-                </div>
+
             </footer>
         </div>
 
@@ -493,23 +543,7 @@
             </div>
         </div>
 
-<div class="modal-backdrop sync-backdrop hidden" id="syncModal">
-            <div class="modal sync-modal" role="status" aria-live="polite">
-                <div class="sync-modal-icon" aria-hidden="true">
-                    <svg class="icon"><use href="#i-sync" /></svg>
-                </div>
-                <h2 id="syncModalTitle">Syncing…</h2>
-                <p class="hint" id="syncModalPhase"></p>
-                <div class="sync-modal-bar"><span id="syncModalFill"></span></div>
-                <div class="sync-modal-meta">
-                    <span id="syncModalFile"></span>
-                    <strong id="syncModalPercent"></strong>
-                </div>
-                <p class="hint" id="syncModalHint"></p>
-            </div>
-        </div>
-
-        <div class="modal-backdrop hidden" id="confirmModal">
+<div class="modal-backdrop hidden" id="confirmModal">
             <div class="modal" role="dialog" aria-modal="true">
                 <div class="modal-head">
                     <h2 id="confirmTitle">Confirm</h2>
@@ -605,6 +639,8 @@
                 </div>
             </div>
         </div>
+
+        <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
         <script src="./renderer.js"></script>
     </body>
