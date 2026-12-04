@@ -1,7 +1,17 @@
-use picstome_sync_core::mock::{start_mock_server, MockServerOptions};
+use picstome_sync_core::mock::{start_mock_server, DirectUploadMode, MockServerOptions};
 
 #[tokio::main]
 async fn main() {
+    let direct_uploads = match std::env::var("DIRECT_UPLOADS")
+        .unwrap_or_else(|_| "direct".into())
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "unavailable" => DirectUploadMode::Unavailable,
+        "unsupported" => DirectUploadMode::Unsupported,
+        _ => DirectUploadMode::Direct,
+    };
     let options = MockServerOptions {
         host: std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into()),
         port: std::env::var("PORT")
@@ -17,6 +27,7 @@ async fn main() {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(0),
+        direct_uploads,
     };
 
     let mock = match start_mock_server(options).await {

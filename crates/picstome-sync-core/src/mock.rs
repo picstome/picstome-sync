@@ -1,16 +1,17 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::body::Body;
-use axum::extract::{Multipart, Path as AxumPath, Query, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HOST, RANGE,
+    ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HOST, RANGE,
+    TRANSFER_ENCODING,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -70,6 +71,15 @@ pub struct GalleryRecord {
     pub keep_original_size: bool,
 }
 
+/// Bytes uploaded to a pre-signed URL, waiting for `POST /photos/complete`.
+#[derive(Debug, Clone)]
+struct PendingUpload {
+    gallery_id: String,
+    filename: String,
+    content_type: String,
+    data: Option<Vec<u8>>,
+}
+
 #[derive(Debug)]
 pub struct MockState {
     pub galleries: RwLock<HashMap<String, GalleryRecord>>,
@@ -78,10 +88,20 @@ pub struct MockState {
     rev: AtomicU64,
     next_id: AtomicU64,
     photo_size: usize,
+    pending: RwLock<HashMap<String, PendingUpload>>,
+    direct_uploads: DirectUploadMode,
+    /// Number of PUTs that will answer 500 InternalError before recovering.
+    pub fail_next_puts: AtomicU32,
+    /// Number of completes that will answer 422 upload_integrity_error.
+    pub fail_next_completes_with_integrity_error: AtomicU32,
+    pub sign_calls: AtomicU64,
+    pub put_calls: AtomicU64,
+    pub complete_calls: AtomicU64,
+    pub multipart_calls: AtomicU64,
 }
 
 impl MockState {
-    fn new(photo_size: usize, token: String) -> Self {
+    fn new(photo_size: usize, token: String, direct_uploads: DirectUploadMode) -> Self {
         Self {
             galleries: RwLock::new(seed_galleries(photo_size)),
             token,
@@ -89,6 +109,14 @@ impl MockState {
             rev: AtomicU64::new(1),
             next_id: AtomicU64::new(1000),
             photo_size,
+            pending: RwLock::new(HashMap::new()),
+            direct_uploads,
+            fail_next_puts: AtomicU32::new(0),
+            fail_next_completes_with_integrity_error: AtomicU32::new(0),
+            sign_calls: AtomicU64::new(0),
+            put_calls: AtomicU64::new(0),
+            complete_calls: AtomicU64::new(0),
+            multipart_calls: AtomicU64::new(0),
         }
     }
 
@@ -198,6 +226,18 @@ pub fn seed_galleries(photo_size: usize) -> HashMap<String, GalleryRecord> {
     galleries
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DirectUploadMode {
+    /// `sign` hands out pre-signed URLs and `complete` accepts the upload.
+    #[default]
+    Direct,
+    /// `sign` answers `direct: false` (storage unavailable): clients fall back
+    /// to multipart.
+    Unavailable,
+    /// Old server: the direct-upload routes are not registered at all.
+    Unsupported,
+}
+
 #[derive(Debug, Clone)]
 pub struct MockServerOptions {
     pub host: String,
@@ -205,6 +245,7 @@ pub struct MockServerOptions {
     pub photo_size: usize,
     pub token: String,
     pub latency_ms: u64,
+    pub direct_uploads: DirectUploadMode,
 }
 
 impl Default for MockServerOptions {
@@ -215,6 +256,7 @@ impl Default for MockServerOptions {
             photo_size: 32 * 1024,
             token: DEFAULT_TOKEN.into(),
             latency_ms: 0,
+            direct_uploads: DirectUploadMode::default(),
         }
     }
 }
@@ -635,49 +677,19 @@ async fn manifest(
     )
 }
 
-async fn upload_photo(
-    State(state): State<Arc<MockState>>,
-    headers: HeaderMap,
-    mut multipart: Multipart,
-) -> Response {
-    if !is_authorized(&headers, &state) {
-        return unauthorized();
-    }
-
-    let mut gallery_id = String::new();
-    let mut filename = String::new();
-    let mut data: Vec<u8> = Vec::new();
-
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let name = field.name().unwrap_or_default().to_string();
-        if name == "gallery_id" {
-            gallery_id = field.text().await.unwrap_or_default();
-        } else if name == "file" {
-            filename = field.file_name().unwrap_or_default().to_string();
-            data = field
-                .bytes()
-                .await
-                .map(|bytes| bytes.to_vec())
-                .unwrap_or_default();
-        }
-    }
-
-    let Some(key) = identity_key(&filename) else {
-        return json_response(
-            StatusCode::BAD_REQUEST,
-            json!({"message": "Invalid filename", "code": "invalid_filename"}),
-        );
-    };
-
-    let mut galleries = state.galleries.write().await;
-    let Some(gallery) = galleries.get_mut(&gallery_id) else {
-        return json_response(
-            StatusCode::NOT_FOUND,
-            json!({"message": "Unknown gallery", "code": "unknown_gallery"}),
-        );
-    };
-
-    let hash = sha256_hex(&data);
+/// Common registration for both multipart and direct uploads. The caller holds
+/// the galleries lock and passes the already-stored bytes and hash (multipart
+/// recomputes it, direct uploads trust the client hash like the real server).
+/// Returns the JSON body and whether a photo was created or a version added.
+fn register_photo(
+    state: &MockState,
+    gallery: &mut GalleryRecord,
+    filename: String,
+    data: Vec<u8>,
+    hash: String,
+    include_unchanged: bool,
+) -> (Value, bool) {
+    let key = identity_key(&filename).unwrap_or_default();
     let existing = gallery
         .photos
         .iter()
@@ -686,19 +698,20 @@ async fn upload_photo(
     if let Some(index) = existing {
         if gallery.photos[index].hash == hash {
             let photo = &gallery.photos[index];
-            return json_response(
-                StatusCode::OK,
-                json!({
-                    "id": photo.id,
-                    "filename": photo.filename,
-                    "rev": gallery.rev,
-                    "hash": photo.hash,
-                    "size": photo.data.len(),
-                    "version_count": photo.version_count,
-                    "version_number": photo.version_number,
-                    "unchanged": true,
-                }),
-            );
+            let mut response = json!({
+                "id": photo.id,
+                "filename": photo.filename,
+                "rev": gallery.rev,
+                "hash": photo.hash,
+                "size": photo.data.len(),
+                "version_count": photo.version_count,
+                "version_number": photo.version_number,
+            });
+            // Direct uploads mirror the real server, which omits the flag.
+            if include_unchanged {
+                response["unchanged"] = json!(true);
+            }
+            return (response, false);
         }
         // Like Picstome: the new upload becomes the current version, name
         // included (a RAW uploaded after its JPEG would become what clients
@@ -720,18 +733,17 @@ async fn upload_photo(
             "version_number": photo.version_number,
         });
         state.touch(gallery);
-        return json_response(StatusCode::OK, response);
+        return (response, true);
     }
 
     let id = state.next_id();
-    let photo = make_photo(
+    let mut photo = make_photo(
         format!("p{id}"),
         filename,
         &format!("upload-{id}"),
         data.len(),
         1,
     );
-    let mut photo = photo;
     photo.data = Arc::new(data);
     photo.hash = hash;
     let response = json!({
@@ -745,7 +757,399 @@ async fn upload_photo(
     });
     gallery.photos.push(photo);
     state.touch(gallery);
+    (response, true)
+}
+
+async fn upload_photo(
+    State(state): State<Arc<MockState>>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    if !is_authorized(&headers, &state) {
+        return unauthorized();
+    }
+    state.multipart_calls.fetch_add(1, Ordering::SeqCst);
+
+    let mut gallery_id = String::new();
+    let mut filename = String::new();
+    let mut data: Vec<u8> = Vec::new();
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or_default().to_string();
+        if name == "gallery_id" {
+            gallery_id = field.text().await.unwrap_or_default();
+        } else if name == "file" {
+            filename = field.file_name().unwrap_or_default().to_string();
+            data = field
+                .bytes()
+                .await
+                .map(|bytes| bytes.to_vec())
+                .unwrap_or_default();
+        }
+    }
+
+    if identity_key(&filename).is_none() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"message": "Invalid filename", "code": "invalid_filename"}),
+        );
+    }
+
+    let hash = sha256_hex(&data);
+    let mut galleries = state.galleries.write().await;
+    let Some(gallery) = galleries.get_mut(&gallery_id) else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            json!({"message": "Unknown gallery", "code": "unknown_gallery"}),
+        );
+    };
+
+    let (response, _) = register_photo(&state, gallery, filename, data, hash, true);
     json_response(StatusCode::OK, response)
+}
+
+fn mime_for(filename: &str) -> &'static str {
+    match crate::identity::extension_of(filename).as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "tiff" => "image/tiff",
+        "dng" => "image/x-adobe-dng",
+        "cr3" => "image/x-canon-cr3",
+        "cr2" => "image/x-canon-cr2",
+        "arw" => "image/x-sony-arw",
+        "nef" => "image/x-nikon-nef",
+        "raf" => "image/x-fuji-raf",
+        "orf" => "image/x-olympus-orf",
+        "rw2" => "image/x-panasonic-rw2",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "ogg" => "video/ogg",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Consume one injected failure, if any are queued.
+fn take_failure(counter: &AtomicU32) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        if current == 0 {
+            return false;
+        }
+        match counter.compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn xml_error(status: StatusCode, code: &str, message: &str) -> Response {
+    let body = format!(
+        "<Error><Code>{}</Code><Message>{}</Message></Error>",
+        escape_html(code),
+        escape_html(message)
+    );
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/xml")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+fn validation_error(field: &str) -> Response {
+    json_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({
+            "message": "The given data was invalid.",
+            "errors": {field: ["The field is invalid."]},
+            "code": "validation_error",
+        }),
+    )
+}
+
+fn validation_body(body: &Value) -> Option<String> {
+    let gallery_id = body.get("gallery_id").and_then(Value::as_str);
+    let filename = body.get("filename").and_then(Value::as_str);
+    let size = body.get("size").and_then(Value::as_u64);
+    let hash = body.get("hash").and_then(Value::as_str);
+    if gallery_id.is_none_or(str::is_empty) {
+        return Some("gallery_id".into());
+    }
+    if filename.is_none_or(str::is_empty) {
+        return Some("filename".into());
+    }
+    match size {
+        Some(size) if size > 0 => {}
+        _ => return Some("size".into()),
+    }
+    match hash {
+        Some(hash) if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) => {}
+        _ => return Some("hash".into()),
+    }
+    None
+}
+
+/// `complete` has no filename, but does have the storage `path`.
+fn validation_complete(body: &Value) -> Option<String> {
+    let gallery_id = body.get("gallery_id").and_then(Value::as_str);
+    let path = body.get("path").and_then(Value::as_str);
+    let size = body.get("size").and_then(Value::as_u64);
+    let hash = body.get("hash").and_then(Value::as_str);
+    if gallery_id.is_none_or(str::is_empty) {
+        return Some("gallery_id".into());
+    }
+    if path.is_none_or(str::is_empty) {
+        return Some("path".into());
+    }
+    match size {
+        Some(size) if size > 0 => {}
+        _ => return Some("size".into()),
+    }
+    match hash {
+        Some(hash) if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) => {}
+        _ => return Some("hash".into()),
+    }
+    None
+}
+
+/// `POST /api/v1/photos/sign`: hand out a pre-signed URL for a direct upload.
+async fn sign_upload(
+    State(state): State<Arc<MockState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !is_authorized(&headers, &state) {
+        return unauthorized();
+    }
+    state.sign_calls.fetch_add(1, Ordering::SeqCst);
+
+    if let Some(field) = validation_body(&body) {
+        return validation_error(&field);
+    }
+    let gallery_id = body["gallery_id"].as_str().unwrap_or_default().to_string();
+    let filename = body["filename"].as_str().unwrap_or_default().to_string();
+    let size = body["size"].as_u64().unwrap_or_default();
+    let hash = body["hash"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let base = host_base(&headers);
+    {
+        let galleries = state.galleries.read().await;
+        let Some(gallery) = galleries.get(&gallery_id) else {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                json!({"message": "Unknown gallery", "code": "unknown_gallery"}),
+            );
+        };
+        if identity_key(&filename).is_none() {
+            return json_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"message": "Invalid filename", "code": "invalid_filename"}),
+            );
+        }
+        let key = identity_key(&filename).unwrap_or_default();
+        if let Some(photo) = gallery
+            .photos
+            .iter()
+            .find(|photo| photo.identity_key == key && photo.hash == hash)
+        {
+            return json_response(
+                StatusCode::OK,
+                json!({
+                    "id": photo.id,
+                    "filename": photo.filename,
+                    "rev": gallery.rev,
+                    "hash": photo.hash,
+                    "size": photo.data.len(),
+                    "version_count": photo.version_count,
+                    "version_number": photo.version_number,
+                    "unchanged": true,
+                }),
+            );
+        }
+    }
+
+    // Storage unavailable: nothing left to sign, clients fall back to multipart.
+    if state.direct_uploads == DirectUploadMode::Unavailable {
+        return json_response(StatusCode::OK, json!({"unchanged": false, "direct": false}));
+    }
+
+    if size > 5 * 1024 * 1024 * 1024 {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"message": "File too large", "code": "file_too_large"}),
+        );
+    }
+
+    let token = format!("{:032x}", rand::random::<u128>());
+    let content_type = mime_for(&filename);
+    state.pending.write().await.insert(
+        token.clone(),
+        PendingUpload {
+            gallery_id,
+            filename: filename.clone(),
+            content_type: content_type.to_string(),
+            data: None,
+        },
+    );
+    json_response(
+        StatusCode::OK,
+        json!({
+            "unchanged": false,
+            "direct": true,
+            "method": "PUT",
+            "url": format!("{base}/s3-tmp/{token}?X-Amz-Signature=fake"),
+            "headers": {"Content-Type": content_type},
+            "path": token,
+            "expires_in": 3600,
+        }),
+    )
+}
+
+/// `PUT /s3-tmp/:path`: the fake pre-signed storage endpoint. It intentionally
+/// skips Bearer auth (and, like S3, rejects requests that carry one).
+async fn put_storage(
+    State(state): State<Arc<MockState>>,
+    AxumPath(path): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    state.put_calls.fetch_add(1, Ordering::SeqCst);
+
+    if headers.contains_key(AUTHORIZATION) {
+        return xml_error(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "Unsupported Authorization header",
+        );
+    }
+    if headers
+        .get(TRANSFER_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+    {
+        return xml_error(
+            StatusCode::LENGTH_REQUIRED,
+            "MissingContentLength",
+            "You must provide the Content-Length HTTP header.",
+        );
+    }
+
+    let mut pending = state.pending.write().await;
+    let Some(upload) = pending.get_mut(&path) else {
+        return xml_error(StatusCode::FORBIDDEN, "AccessDenied", "Request has expired");
+    };
+
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if content_type != upload.content_type {
+        return xml_error(
+            StatusCode::FORBIDDEN,
+            "SignatureDoesNotMatch",
+            "The request signature we calculated does not match the signature you provided.",
+        );
+    }
+
+    if take_failure(&state.fail_next_puts) {
+        return xml_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            "We encountered an internal error. Please try again.",
+        );
+    }
+
+    upload.data = Some(body.to_vec());
+    StatusCode::OK.into_response()
+}
+
+/// `POST /api/v1/photos/complete`: register the bytes uploaded to storage.
+async fn complete_upload(
+    State(state): State<Arc<MockState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !is_authorized(&headers, &state) {
+        return unauthorized();
+    }
+    state.complete_calls.fetch_add(1, Ordering::SeqCst);
+
+    if let Some(field) = validation_complete(&body) {
+        return validation_error(&field);
+    }
+    let gallery_id = body["gallery_id"].as_str().unwrap_or_default().to_string();
+    let path = body["path"].as_str().unwrap_or_default().to_string();
+    let size = body["size"].as_u64().unwrap_or_default();
+    let hash = body["hash"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    {
+        let galleries = state.galleries.read().await;
+        if !galleries.contains_key(&gallery_id) {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                json!({"message": "Unknown gallery", "code": "unknown_gallery"}),
+            );
+        }
+    }
+
+    let mut pending = state.pending.write().await;
+    let Some(upload) = pending.get(&path) else {
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"message": "Invalid upload", "code": "invalid_upload"}),
+        );
+    };
+    if upload.gallery_id != gallery_id {
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"message": "Invalid upload", "code": "invalid_upload"}),
+        );
+    }
+    let Some(data) = upload.data.clone() else {
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"message": "Upload missing", "code": "upload_missing"}),
+        );
+    };
+    let filename = upload.filename.clone();
+
+    if take_failure(&state.fail_next_completes_with_integrity_error) || data.len() as u64 != size {
+        pending.remove(&path);
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"message": "Upload integrity error", "code": "upload_integrity_error"}),
+        );
+    }
+
+    let status = {
+        let mut galleries = state.galleries.write().await;
+        let Some(gallery) = galleries.get_mut(&gallery_id) else {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                json!({"message": "Unknown gallery", "code": "unknown_gallery"}),
+            );
+        };
+        let (response, changed) = register_photo(&state, gallery, filename, data, hash, false);
+        (
+            if changed {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            },
+            response,
+        )
+    };
+    pending.remove(&path);
+    json_response(status.0, status.1)
 }
 
 async fn delete_photos(
@@ -1059,9 +1463,13 @@ async fn dev_gallery(
 }
 
 pub async fn start_mock_server(options: MockServerOptions) -> std::io::Result<MockServer> {
-    let state = Arc::new(MockState::new(options.photo_size, options.token.clone()));
+    let state = Arc::new(MockState::new(
+        options.photo_size,
+        options.token.clone(),
+        options.direct_uploads,
+    ));
 
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/", get(home))
         .route("/authorize", get(authorize))
         .route("/api/v1/dev/login", post(dev_login))
@@ -1078,8 +1486,17 @@ pub async fn start_mock_server(options: MockServerOptions) -> std::io::Result<Mo
         .route("/api/v1/manifest", get(manifest))
         .route("/api/v1/photos", post(upload_photo).delete(delete_photos))
         .route("/files/:gallery/:photo", get(file))
-        .route("/covers/:cover", get(cover))
-        .with_state(state.clone());
+        .route("/covers/:cover", get(cover));
+    if options.direct_uploads != DirectUploadMode::Unsupported {
+        app = app
+            .route("/api/v1/photos/sign", post(sign_upload))
+            .route("/api/v1/photos/complete", post(complete_upload))
+            .route(
+                "/s3-tmp/:path",
+                put(put_storage).layer(DefaultBodyLimit::disable()),
+            );
+    }
+    let app = app.with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind((options.host.as_str(), options.port)).await?;
     let address = listener.local_addr()?;
@@ -1101,4 +1518,720 @@ pub async fn start_mock_server(options: MockServerOptions) -> std::io::Result<Mo
         shutdown: Some(shutdown_tx),
         handle,
     })
+}
+
+#[cfg(test)]
+mod direct_upload_tests {
+    use super::*;
+    use reqwest::Client;
+
+    async fn start(mode: DirectUploadMode) -> MockServer {
+        start_mock_server(MockServerOptions {
+            direct_uploads: mode,
+            ..Default::default()
+        })
+        .await
+        .expect("mock server")
+    }
+
+    fn client(mock: &MockServer) -> Client {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", mock.token)).unwrap(),
+        );
+        Client::builder().default_headers(headers).build().unwrap()
+    }
+
+    fn sha256_hex_str(data: &[u8]) -> String {
+        sha256_hex(data)
+    }
+
+    fn payload(size: usize) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF];
+        bytes.resize(size, 7);
+        bytes
+    }
+
+    async fn sign(
+        client: &Client,
+        mock: &MockServer,
+        gallery_id: &str,
+        filename: &str,
+        size: usize,
+        hash: &str,
+    ) -> reqwest::Response {
+        client
+            .post(format!("{}/api/v1/photos/sign", mock.url))
+            .json(&json!({
+                "gallery_id": gallery_id,
+                "filename": filename,
+                "size": size,
+                "hash": hash,
+            }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn complete(
+        client: &Client,
+        mock: &MockServer,
+        gallery_id: &str,
+        path: &str,
+        size: usize,
+        hash: &str,
+    ) -> reqwest::Response {
+        client
+            .post(format!("{}/api/v1/photos/complete", mock.url))
+            .json(&json!({
+                "gallery_id": gallery_id,
+                "path": path,
+                "size": size,
+                "hash": hash,
+            }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn sign_and_put(
+        client: &Client,
+        mock: &MockServer,
+        gallery_id: &str,
+        filename: &str,
+        data: &[u8],
+        hash: &str,
+    ) -> String {
+        let signed = sign(client, mock, gallery_id, filename, data.len(), hash)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        let response = put(
+            signed["url"].as_str().unwrap(),
+            signed["headers"]["Content-Type"].as_str().unwrap(),
+            data,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        signed["path"].as_str().unwrap().to_string()
+    }
+
+    fn body_code(body: &Value) -> String {
+        body["code"].as_str().unwrap_or_default().to_string()
+    }
+
+    /// The pre-signed PUT must not carry the API Bearer token.
+    async fn put(url: &str, content_type: &str, data: &[u8]) -> reqwest::Response {
+        Client::new()
+            .put(url)
+            .header(CONTENT_TYPE, content_type)
+            .body(data.to_vec())
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn direct_upload_flow_creates_photo_and_is_unchanged_on_repeat() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(1024);
+        let hash = sha256_hex_str(&data);
+
+        let signed: Value = sign(&http, &mock, "G123", "DIRECT_0001.jpg", data.len(), &hash)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(signed["direct"], true);
+        assert_eq!(signed["method"], "PUT");
+        assert_eq!(signed["headers"]["Content-Type"], "image/jpeg");
+        assert_eq!(signed["expires_in"], 3600);
+        let url = signed["url"].as_str().unwrap().to_string();
+        let path = signed["path"].as_str().unwrap().to_string();
+
+        let response = put(&url, "image/jpeg", &data).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let completed = http
+            .post(format!("{}/api/v1/photos/complete", mock.url))
+            .json(&json!({
+                "gallery_id": "G123",
+                "path": path,
+                "size": data.len(),
+                "hash": hash,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(completed.status(), StatusCode::CREATED);
+        let body: Value = completed.json().await.unwrap();
+        assert_eq!(body["hash"], hash);
+
+        let manifest: Value = http
+            .get(format!("{}/api/v1/manifest?gallery=G123", mock.url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let photo = manifest["photos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|photo| photo["filename"] == "DIRECT_0001.jpg")
+            .expect("uploaded photo in manifest");
+        assert_eq!(photo["hash"], hash);
+        assert_eq!(photo["size"], data.len());
+
+        // Signing again with the same name and hash reports nothing to do.
+        let again: Value = sign(&http, &mock, "G123", "DIRECT_0001.jpg", data.len(), &hash)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(again["unchanged"], true);
+        assert_eq!(again["direct"], Value::Null);
+
+        assert_eq!(mock.state.sign_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.state.put_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.state.complete_calls.load(Ordering::SeqCst), 1);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn put_rejects_authorization_header() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(64);
+        let hash = sha256_hex_str(&data);
+        let signed: Value = sign(&http, &mock, "G123", "AUTH_0001.jpg", data.len(), &hash)
+            .await
+            .json()
+            .await
+            .unwrap();
+        let response = Client::new()
+            .put(signed["url"].as_str().unwrap())
+            .header(CONTENT_TYPE, "image/jpeg")
+            .header(AUTHORIZATION, format!("Bearer {}", mock.token))
+            .body(data)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn put_rejects_chunked_body() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(64);
+        let hash = sha256_hex_str(&data);
+        let signed: Value = sign(&http, &mock, "G123", "CHUNK_0001.jpg", data.len(), &hash)
+            .await
+            .json()
+            .await
+            .unwrap();
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![Ok(Bytes::from(data))];
+        let body = reqwest::Body::wrap_stream(futures::stream::iter(chunks));
+        let response = Client::new()
+            .put(signed["url"].as_str().unwrap())
+            .header(CONTENT_TYPE, "image/jpeg")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::LENGTH_REQUIRED);
+        let text = response.text().await.unwrap();
+        assert!(text.contains("MissingContentLength"), "{text}");
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn complete_rejects_unknown_path_and_missing_bytes() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(128);
+        let hash = sha256_hex_str(&data);
+
+        let unknown = http
+            .post(format!("{}/api/v1/photos/complete", mock.url))
+            .json(&json!({
+                "gallery_id": "G123",
+                "path": "does-not-exist",
+                "size": data.len(),
+                "hash": hash,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = unknown.json().await.unwrap();
+        assert_eq!(body["code"], "invalid_upload");
+
+        let signed: Value = sign(&http, &mock, "G123", "MISSING_0001.jpg", data.len(), &hash)
+            .await
+            .json()
+            .await
+            .unwrap();
+        let path = signed["path"].as_str().unwrap();
+        let missing = http
+            .post(format!("{}/api/v1/photos/complete", mock.url))
+            .json(&json!({
+                "gallery_id": "G123",
+                "path": path,
+                "size": data.len(),
+                "hash": hash,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = missing.json().await.unwrap();
+        assert_eq!(body["code"], "upload_missing");
+
+        // The pending upload was not discarded: a PUT can still complete it.
+        assert_eq!(mock.state.pending.read().await.len(), 1);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn complete_size_mismatch_removes_pending_upload() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(256);
+        let hash = sha256_hex_str(&data);
+        let signed: Value = sign(&http, &mock, "G123", "SIZE_0001.jpg", data.len(), &hash)
+            .await
+            .json()
+            .await
+            .unwrap();
+        let url = signed["url"].as_str().unwrap().to_string();
+        let path = signed["path"].as_str().unwrap().to_string();
+        put(&url, "image/jpeg", &data).await;
+
+        let completed = http
+            .post(format!("{}/api/v1/photos/complete", mock.url))
+            .json(&json!({
+                "gallery_id": "G123",
+                "path": path,
+                "size": data.len() + 1,
+                "hash": hash,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(completed.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = completed.json().await.unwrap();
+        assert_eq!(body["code"], "upload_integrity_error");
+
+        let retry = http
+            .post(format!("{}/api/v1/photos/complete", mock.url))
+            .json(&json!({
+                "gallery_id": "G123",
+                "path": path,
+                "size": data.len(),
+                "hash": sha256_hex_str(&data),
+            }))
+            .send()
+            .await
+            .unwrap();
+        let body: Value = retry.json().await.unwrap();
+        assert_eq!(body["code"], "invalid_upload");
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn unavailable_mode_answers_direct_false() {
+        let mock = start(DirectUploadMode::Unavailable).await;
+        let http = client(&mock);
+        let data = payload(16);
+        let hash = sha256_hex_str(&data);
+        let response = sign(&http, &mock, "G123", "OFF_0001.jpg", data.len(), &hash).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["direct"], false);
+        assert_eq!(body["unchanged"], false);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn unavailable_mode_still_reports_unchanged_photos() {
+        let mock = start(DirectUploadMode::Unavailable).await;
+        let http = client(&mock);
+        let manifest: Value = http
+            .get(format!("{}/api/v1/manifest?gallery=G123", mock.url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let photo = &manifest["photos"][0];
+        let filename = photo["filename"].as_str().unwrap().to_string();
+        let hash = photo["hash"].as_str().unwrap().to_string();
+        let size = photo["size"].as_u64().unwrap();
+
+        let response = sign(&http, &mock, "G123", &filename, size as usize, &hash).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["unchanged"], true);
+        assert_eq!(body["hash"], hash);
+        assert_eq!(body["direct"], Value::Null);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn unsupported_mode_has_no_direct_upload_routes() {
+        let mock = start(DirectUploadMode::Unsupported).await;
+        let http = client(&mock);
+        let data = payload(16);
+        let hash = sha256_hex_str(&data);
+        let response = sign(&http, &mock, "G123", "OLD_0001.jpg", data.len(), &hash).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn injected_failures_decrement_and_recover() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(64);
+        let hash = sha256_hex_str(&data);
+        mock.state.fail_next_puts.store(1, Ordering::SeqCst);
+
+        let signed: Value = sign(&http, &mock, "G123", "FAIL_0001.jpg", data.len(), &hash)
+            .await
+            .json()
+            .await
+            .unwrap();
+        let url = signed["url"].as_str().unwrap().to_string();
+        let path = signed["path"].as_str().unwrap().to_string();
+
+        let failed = put(&url, "image/jpeg", &data).await;
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(mock.state.fail_next_puts.load(Ordering::SeqCst), 0);
+
+        let missing = http
+            .post(format!("{}/api/v1/photos/complete", mock.url))
+            .json(&json!({"gallery_id": "G123", "path": path, "size": data.len(), "hash": hash}))
+            .send()
+            .await
+            .unwrap();
+        let body: Value = missing.json().await.unwrap();
+        assert_eq!(body["code"], "upload_missing");
+
+        // A retried PUT now succeeds.
+        assert_eq!(
+            put(&url, "image/jpeg", &data).await.status(),
+            StatusCode::OK
+        );
+
+        mock.state
+            .fail_next_completes_with_integrity_error
+            .store(1, Ordering::SeqCst);
+        let failed_complete = http
+            .post(format!("{}/api/v1/photos/complete", mock.url))
+            .json(&json!({"gallery_id": "G123", "path": path, "size": data.len(), "hash": hash}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed_complete.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = failed_complete.json().await.unwrap();
+        assert_eq!(body["code"], "upload_integrity_error");
+        assert_eq!(
+            mock.state
+                .fail_next_completes_with_integrity_error
+                .load(Ordering::SeqCst),
+            0
+        );
+
+        // The failed complete discarded the pending upload.
+        let retry = complete(&http, &mock, "G123", &path, data.len(), &hash).await;
+        assert_eq!(retry.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = retry.json().await.unwrap();
+        assert_eq!(body_code(&body), "invalid_upload");
+        mock.close().await;
+    }
+
+    async fn photo_ref(mock: &MockServer, http: &Client, index: usize) -> (String, String, usize) {
+        let manifest: Value = http
+            .get(format!("{}/api/v1/manifest?gallery=G123", mock.url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let photo = &manifest["photos"][index];
+        (
+            photo["filename"].as_str().unwrap().to_string(),
+            photo["hash"].as_str().unwrap().to_string(),
+            photo["size"].as_u64().unwrap() as usize,
+        )
+    }
+
+    #[tokio::test]
+    async fn sign_and_complete_validation_errors() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(16);
+        let hash = sha256_hex_str(&data);
+
+        // Missing field.
+        let response = http
+            .post(format!("{}/api/v1/photos/sign", mock.url))
+            .json(&json!({"gallery_id": "G123", "filename": "V.jpg", "size": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body_code(&response.json::<Value>().await.unwrap()),
+            "validation_error"
+        );
+
+        // Hash that is not 64 hex chars.
+        let response = sign(&http, &mock, "G123", "V.jpg", data.len(), "abc").await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body_code(&response.json::<Value>().await.unwrap()),
+            "validation_error"
+        );
+
+        // Size that is not a positive integer.
+        let response = sign(&http, &mock, "G123", "V.jpg", 0, &hash).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body_code(&response.json::<Value>().await.unwrap()),
+            "validation_error"
+        );
+
+        // complete: missing field and bad hash.
+        let response = http
+            .post(format!("{}/api/v1/photos/complete", mock.url))
+            .json(&json!({"gallery_id": "G123", "path": "x", "size": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body_code(&response.json::<Value>().await.unwrap()),
+            "validation_error"
+        );
+        let response = complete(&http, &mock, "G123", "x", data.len(), "nope").await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body_code(&response.json::<Value>().await.unwrap()),
+            "validation_error"
+        );
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn sign_and_complete_reject_unknown_gallery() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(16);
+        let hash = sha256_hex_str(&data);
+
+        let response = sign(&http, &mock, "G_NOPE", "G.jpg", data.len(), &hash).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_code(&response.json::<Value>().await.unwrap()),
+            "unknown_gallery"
+        );
+
+        let response = complete(&http, &mock, "G_NOPE", "whatever", data.len(), &hash).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_code(&response.json::<Value>().await.unwrap()),
+            "unknown_gallery"
+        );
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn sign_rejects_bad_filename_and_oversized_file() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(16);
+        let hash = sha256_hex_str(&data);
+
+        let response = sign(&http, &mock, "G123", ".hidden.jpg", data.len(), &hash).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body_code(&response.json::<Value>().await.unwrap()),
+            "invalid_filename"
+        );
+
+        let too_big = 5 * 1024 * 1024 * 1024 + 1;
+        let response = sign(&http, &mock, "G123", "BIG_0001.jpg", too_big, &hash).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            body_code(&response.json::<Value>().await.unwrap()),
+            "file_too_large"
+        );
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn put_rejects_unknown_path_and_wrong_content_type() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(16);
+        let hash = sha256_hex_str(&data);
+
+        let response = put(
+            &format!("{}/s3-tmp/unknown?X-Amz-Signature=fake", mock.url),
+            "image/jpeg",
+            &data,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(response.text().await.unwrap().contains("AccessDenied"));
+
+        let signed: Value = sign(&http, &mock, "G123", "SIG_0001.jpg", data.len(), &hash)
+            .await
+            .json()
+            .await
+            .unwrap();
+        let response = put(signed["url"].as_str().unwrap(), "video/mp4", &data).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(response
+            .text()
+            .await
+            .unwrap()
+            .contains("SignatureDoesNotMatch"));
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn complete_rejects_path_from_another_gallery() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(16);
+        let hash = sha256_hex_str(&data);
+        let path = sign_and_put(&http, &mock, "G123", "CROSS_0001.jpg", &data, &hash).await;
+
+        let response = complete(&http, &mock, "G456", &path, data.len(), &hash).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body_code(&response.json::<Value>().await.unwrap()),
+            "invalid_upload"
+        );
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn complete_creates_a_new_version_and_reports_unchanged_without_flag() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(300);
+        let hash = sha256_hex_str(&data);
+        let path = sign_and_put(&http, &mock, "G123", "VER_0001.jpg", &data, &hash).await;
+
+        let created = complete(&http, &mock, "G123", &path, data.len(), &hash).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        // Same identity key, new bytes/hash: a new version.
+        let data2 = payload(400);
+        let hash2 = sha256_hex_str(&data2);
+        let path2 = sign_and_put(&http, &mock, "G123", "VER_0001.jpg", &data2, &hash2).await;
+        let versioned = complete(&http, &mock, "G123", &path2, data2.len(), &hash2).await;
+        assert_eq!(versioned.status(), StatusCode::CREATED);
+        let body: Value = versioned.json().await.unwrap();
+        assert_eq!(body["version_count"], 2);
+        assert_eq!(body["hash"], hash2);
+
+        // Same name and the current hash: 200 without `unchanged`. Sign with a
+        // different hash to obtain a storage path, then complete with the
+        // current hash (the server trusts the client hash).
+        let other_hash = sha256_hex_str(b"another");
+        let signed: Value = sign(
+            &http,
+            &mock,
+            "G123",
+            "VER_0001.jpg",
+            data2.len(),
+            &other_hash,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        let response = put(signed["url"].as_str().unwrap(), "image/jpeg", &data2).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let path3 = signed["path"].as_str().unwrap();
+        let unchanged = complete(&http, &mock, "G123", path3, data2.len(), &hash2).await;
+        assert_eq!(unchanged.status(), StatusCode::OK);
+        let body: Value = unchanged.json().await.unwrap();
+        assert_eq!(body["hash"], hash2);
+        assert!(body.get("unchanged").is_none(), "{body}");
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn sign_accepts_an_uppercase_hash_for_an_existing_photo() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let (filename, hash, size) = photo_ref(&mock, &http, 0).await;
+        let response = sign(
+            &http,
+            &mock,
+            "G123",
+            &filename,
+            size,
+            &hash.to_ascii_uppercase(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["unchanged"], true);
+        assert_eq!(body["hash"], hash);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn put_accepts_bodies_larger_than_the_default_limit() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(3 * 1024 * 1024);
+        let hash = sha256_hex_str(&data);
+        let path = sign_and_put(&http, &mock, "G123", "BIG_BODY_0001.jpg", &data, &hash).await;
+
+        let completed = complete(&http, &mock, "G123", &path, data.len(), &hash).await;
+        assert_eq!(completed.status(), StatusCode::CREATED);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_is_counted() {
+        let mock = start(DirectUploadMode::Direct).await;
+        let http = client(&mock);
+        let data = payload(64);
+        let response = http
+            .post(format!("{}/api/v1/photos", mock.url))
+            .multipart(
+                reqwest::multipart::Form::new()
+                    .text("gallery_id", "G123")
+                    .part(
+                        "file",
+                        reqwest::multipart::Part::bytes(data)
+                            .file_name("MULTI_0001.jpg")
+                            .mime_str("image/jpeg")
+                            .unwrap(),
+                    ),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(mock.state.multipart_calls.load(Ordering::SeqCst), 1);
+        mock.close().await;
+    }
 }
