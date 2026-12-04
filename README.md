@@ -150,7 +150,7 @@ pressed: deleting in Picstome, unlinking, logging out.
   what was written, so re-syncs do not ask or rewrite again. The manual Rate tab
   (deep link or manual pick) is separate and only changes local metadata.
 - **Safety:** writes stay inside the linked folder, filenames are sanitized,
-  and destructive actions require explicit confirmation. Files over 500 MB are
+  and destructive actions require explicit confirmation. Files over 5 GB are
   reported as a warning and left out of the diff on both sides: they are never
   proposed for deletion and never overwritten by the remote copy. When the
   linked folder disappears (renamed, drive unplugged), the gallery offers

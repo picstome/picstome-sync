@@ -12,7 +12,9 @@ use crate::error::{CoreError, CoreResult};
 use crate::identity::{identity_key, is_photo_file, preferred_file};
 use crate::model::{LocalFile, SnapshotFile};
 
-pub const MAX_PHOTO_BYTES: u64 = 500 * 1024 * 1024;
+/// Largest file the scan will hand to the syncer. Kept equal to the upload cap
+/// so a file that passes the scan is never rejected later by the server.
+pub const MAX_PHOTO_BYTES: u64 = crate::api::MAX_UPLOAD_BYTES;
 pub const EDITED_FOLDER_NAMES: &[&str] = &[
     "editadas",
     "editada",

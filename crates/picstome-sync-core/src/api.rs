@@ -102,7 +102,7 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// After the whole body has been handed to hyper, the request still has to
 /// drain hyper's and the kernel's buffers, and the server may spend a while
-/// hashing, validating and copying up to 500 MB to S3 before answering. A
+/// hashing, validating and copying up to 5 GB to S3 before answering. A
 /// connection that dies during that phase is reported by this timeout, not by
 /// the stall timeout, which no longer applies once the body is complete.
 pub const UPLOAD_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5 * 60);

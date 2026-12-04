@@ -500,9 +500,9 @@ pub async fn plan_sync(
         SyncWarningItem {
             kind: "file_too_large".into(),
             message: format!(
-                "{} is larger than {} MB and was not synced",
+                "{} is larger than {} GB and was not synced",
                 filename.as_deref().unwrap_or(&error.path),
-                MAX_PHOTO_BYTES / (1024 * 1024)
+                MAX_PHOTO_BYTES / (1024 * 1024 * 1024)
             ),
             filename,
             preferred: None,

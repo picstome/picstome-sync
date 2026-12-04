@@ -5,7 +5,7 @@ use picstome_sync_core::model::RawMode;
 use picstome_sync_core::api::ApiClient;
 use picstome_sync_core::config::Store;
 use picstome_sync_core::ignored::{GalleryIgnores, IgnoredLocal, IgnoredRemote};
-use picstome_sync_core::localfiles::hash_file;
+use picstome_sync_core::localfiles::{hash_file, MAX_PHOTO_BYTES};
 use picstome_sync_core::mock::{start_mock_server, MockServerOptions};
 use picstome_sync_core::model::{GalleryEntry, Snapshot, SnapshotFile, SNAPSHOT_SCHEMA};
 use picstome_sync_core::plan::{apply_sync, plan_sync, PlanSelection};
@@ -390,6 +390,11 @@ async fn remote_only_snapshot_entries_are_downloaded_not_deleted_remotely() {
 }
 
 #[tokio::test]
+// set_len allocates real space on NTFS, so the sparse 5 GiB file would fill the CI disk.
+#[cfg_attr(
+    windows,
+    ignore = "set_len is not sparse on NTFS and would allocate 5 GB"
+)]
 async fn oversized_files_are_skipped_never_deleted_or_overwritten() {
     let (mock, api, _dir, store, gallery) = setup_sync().await;
     run_gallery_sync(&api, &store, &gallery, SyncOptions::default(), silence())
@@ -403,7 +408,7 @@ async fn oversized_files_are_skipped_never_deleted_or_overwritten() {
         .collect();
     files.sort();
     let big = files[0].clone();
-    let big_size = 501 * 1024 * 1024;
+    let big_size = MAX_PHOTO_BYTES + 1;
     let file = std::fs::OpenOptions::new().write(true).open(&big).unwrap();
     file.set_len(big_size).unwrap();
     drop(file);
