@@ -28,6 +28,17 @@ use crate::transfer::ProgressFn;
 /// ten thousand tiny reads and progress callbacks.
 const UPLOAD_BUFFER_BYTES: usize = 256 * 1024;
 
+/// Largest file the server accepts (same cap as the web uploader). Checked
+/// before touching the disk so an oversized file is skipped without hashing it.
+pub const MAX_UPLOAD_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// A presigned URL can expire or the PUT can fail transiently: sign again and
+/// re-upload the bytes. Three attempts is enough for a flaky link without
+/// turning a broken upload into a long loop.
+const MAX_DIRECT_ATTEMPTS: u32 = 3;
+/// `complete` has no body to re-send, so transient failures (network, 5xx) are
+/// retried in place before falling back to a full re-sign.
+const MAX_COMPLETE_ATTEMPTS: u32 = 3;
+
 fn valid_image_header(filename: &str, header: &[u8]) -> bool {
     match crate::identity::extension_of(filename).as_str() {
         "jpg" | "jpeg" => header.starts_with(&[0xFF, 0xD8, 0xFF]),
@@ -104,6 +115,20 @@ struct ErrorBody {
     code: Option<String>,
 }
 
+/// Why a timed JSON call could not deliver a response. A timeout is separated
+/// because the request may still be running server-side.
+enum SendFailure {
+    Timeout,
+    Error(CoreError),
+}
+
+/// Failure of `complete`: a timeout must never be retried, since the first
+/// request may still register the photo.
+enum CompleteError {
+    Timeout,
+    Failed(CoreError),
+}
+
 #[derive(Debug, Clone)]
 pub struct Me {
     pub email: String,
@@ -170,6 +195,87 @@ fn mime_for(filename: &str) -> &'static str {
     }
 }
 
+/// `complete` codes meaning the stored object cannot be registered (temp file
+/// gone, invalid bytes, quota...). Re-signing and re-uploading is the fix.
+const COMPLETE_RERUN_CODES: &[&str] = &[
+    "upload_integrity_error",
+    "invalid_video",
+    "invalid_image",
+    "unsupported_type",
+    "invalid_filename",
+    "versions_disabled",
+    "file_too_large",
+    "storage_quota_exceeded",
+    "storage_error",
+    "invalid_upload",
+    "upload_missing",
+];
+
+/// A parsed `sign` response: `(url, path, headers)` for the presigned PUT.
+type DirectUploadTarget = (String, String, Vec<(String, String)>);
+
+/// Extract the PUT target from a `sign` response: URL, path and headers.
+///
+/// Headers may be a string (one value) or an array of strings (one pair per
+/// element), matching what the server sends to S3. Look-alike responses that
+/// do not form a usable PUT are rejected as `InvalidData`.
+fn direct_upload_target(signed: &Value) -> CoreResult<DirectUploadTarget> {
+    let method = signed.get("method").and_then(Value::as_str).unwrap_or("");
+    if !method.eq_ignore_ascii_case("PUT") {
+        return Err(CoreError::InvalidData(format!(
+            "unexpected sign response: method {method:?}"
+        )));
+    }
+    let url = signed
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            CoreError::InvalidData("unexpected sign response: missing url".to_string())
+        })?;
+    let path = signed
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            CoreError::InvalidData("unexpected sign response: missing path".to_string())
+        })?;
+
+    let mut headers = Vec::new();
+    let empty = serde_json::Map::new();
+    let object = match signed.get("headers") {
+        None | Some(Value::Null) => &empty,
+        Some(Value::Object(object)) => object,
+        Some(other) => {
+            return Err(CoreError::InvalidData(format!(
+                "unexpected sign response: headers {other}"
+            )))
+        }
+    };
+    for (name, value) in object {
+        match value {
+            Value::String(value) => headers.push((name.clone(), value.clone())),
+            Value::Array(values) => {
+                for value in values {
+                    let value = value.as_str().ok_or_else(|| {
+                        CoreError::InvalidData(format!(
+                            "unexpected sign response: header {name} value {value}"
+                        ))
+                    })?;
+                    headers.push((name.clone(), value.to_string()));
+                }
+            }
+            other => {
+                return Err(CoreError::InvalidData(format!(
+                    "unexpected sign response: header {name} value {other}"
+                )))
+            }
+        }
+    }
+
+    Ok((url.to_string(), path.to_string(), headers))
+}
+
 /// Stream a file for a request body, recording when hyper pulls each chunk and
 /// reporting `(sent, total)` to `on_bytes`. Shared by the multipart upload and
 /// the presigned PUT.
@@ -205,6 +311,22 @@ fn storage_error_message(body: &str) -> Option<String> {
 }
 
 impl ApiClient {
+    /// The JSON client. `read_timeout` bounds sending the request until the
+    /// response *headers* arrive; a call that legitimately waits longer (like
+    /// `complete` moving a video) must use `upload_client` instead.
+    fn json_client(read_timeout: Duration) -> CoreResult<Client> {
+        let mut default_headers = HeaderMap::new();
+        default_headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        Client::builder()
+            .user_agent(concat!("Picstome Sync/", env!("CARGO_PKG_VERSION")))
+            .default_headers(default_headers)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(read_timeout)
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .map_err(Into::into)
+    }
+
     pub fn new(base_url: Option<&str>, token: Option<String>) -> CoreResult<Self> {
         let base_url = base_url
             .unwrap_or(DEFAULT_API_BASE)
@@ -223,13 +345,7 @@ impl ApiClient {
         // copies a large video before replying) fails before any byte is read.
         // They get `upload_client`, without that limit, and a watchdog that
         // separates the sending phase from the waiting-for-the-response phase.
-        let client = Client::builder()
-            .user_agent(concat!("Picstome Sync/", env!("CARGO_PKG_VERSION")))
-            .default_headers(default_headers.clone())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(TRANSFER_READ_TIMEOUT)
-            .tcp_keepalive(Duration::from_secs(30))
-            .build()?;
+        let client = Self::json_client(TRANSFER_READ_TIMEOUT)?;
         let upload_client = Client::builder()
             .user_agent(concat!("Picstome Sync/", env!("CARGO_PKG_VERSION")))
             .default_headers(default_headers)
@@ -258,6 +374,18 @@ impl ApiClient {
     pub fn with_upload_timeouts(mut self, stall: Duration, response: Duration) -> Self {
         self.upload_stall_timeout = stall;
         self.upload_response_timeout = response;
+        self
+    }
+
+    /// Rebuild the JSON client with a shorter `read_timeout` (used by tests to
+    /// prove that long-running calls do not go through it).
+    #[doc(hidden)]
+    pub fn with_api_read_timeout(mut self, read_timeout: Duration) -> Self {
+        // The builder only fails on invalid configuration; the values here are
+        // constants, so a failure would have hit `new` already.
+        if let Ok(client) = Self::json_client(read_timeout) {
+            self.client = client;
+        }
         self
     }
 
@@ -299,29 +427,61 @@ impl ApiClient {
     }
 
     async fn send(&self, method: Method, path: &str, body: Option<Value>) -> CoreResult<Response> {
-        let mut request = self
-            .client
-            .request(method, self.url(path))
-            .timeout(API_REQUEST_TIMEOUT);
+        match self
+            .send_timed(&self.client, method, path, body, API_REQUEST_TIMEOUT)
+            .await
+        {
+            Ok(response) => Ok(response),
+            Err(SendFailure::Timeout) => Err(CoreError::Network("request timed out".to_string())),
+            Err(SendFailure::Error(error)) => Err(error),
+        }
+    }
+
+    /// Prepare and send a JSON call with an explicit per-request timeout and
+    /// client. The client matters: `complete` must not inherit the JSON
+    /// client's `read_timeout`, which would cut it at 60 s regardless of the
+    /// per-request timeout. The timeout stays distinguishable from other
+    /// connection failures: a request that timed out may still be running on
+    /// the server, so callers that must not duplicate work need to know.
+    async fn send_timed(
+        &self,
+        client: &Client,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Response, SendFailure> {
+        let mut request = client.request(method, self.url(path)).timeout(timeout);
         if let Some(token) = self.token().await {
             request = request.bearer_auth(token);
         }
         if let Some(body) = body {
             request = request.json(&body);
         }
-        request.send().await.map_err(Into::into)
+        request.send().await.map_err(|err| {
+            if err.is_timeout() {
+                SendFailure::Timeout
+            } else {
+                SendFailure::Error(CoreError::from(err))
+            }
+        })
     }
 
     async fn decode<T: DeserializeOwned>(response: Response) -> CoreResult<T> {
         let status = response.status();
         let text = response.text().await?;
-        if !status.is_success() {
-            let parsed: Option<ErrorBody> = serde_json::from_str(&text).ok();
+        Self::decode_text(status.as_u16(), &text)
+    }
+
+    /// Shared JSON decoding for an already-read response body.
+    fn decode_text<T: DeserializeOwned>(status: u16, text: &str) -> CoreResult<T> {
+        if !(200..300).contains(&status) {
+            let parsed: Option<ErrorBody> = serde_json::from_str(text).ok();
             let code = parsed
                 .as_ref()
                 .and_then(|body| body.code.clone())
                 .unwrap_or_else(|| {
-                    if status.as_u16() == 401 {
+                    if status == 401 {
                         "unauthorized".to_string()
                     } else {
                         "api_error".to_string()
@@ -329,9 +489,9 @@ impl ApiClient {
                 });
             let message = parsed
                 .and_then(|body| body.message)
-                .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+                .unwrap_or_else(|| format!("HTTP {status}"));
             return Err(CoreError::Api {
-                status: status.as_u16(),
+                status,
                 code,
                 message,
             });
@@ -339,7 +499,7 @@ impl ApiClient {
         if text.is_empty() {
             return serde_json::from_str("null").map_err(Into::into);
         }
-        serde_json::from_str(&text).map_err(Into::into)
+        serde_json::from_str(text).map_err(Into::into)
     }
 
     pub fn authorize_url(&self, nonce: &str) -> CoreResult<String> {
@@ -501,6 +661,15 @@ impl ApiClient {
 
     /// Same as [`ApiClient::upload_photo`], reporting `(sent, total)` bytes as
     /// the body is streamed so a large upload never looks frozen.
+    ///
+    /// Uploads go straight to storage: `sign`, a raw `PUT` of the bytes to the
+    /// presigned URL, then `complete`. The file never passes through PHP, which
+    /// is what lets multi-gigabyte videos upload at all. The client's real
+    /// SHA-256 is sent because the server does not recompute it: it stores the
+    /// value and uses it to deduplicate.
+    ///
+    /// A server without the new routes (404/405) is handled by falling back to
+    /// the old multipart endpoint, so clients keep working with older servers.
     pub async fn upload_photo_with_progress(
         &self,
         gallery_id: &str,
@@ -510,10 +679,195 @@ impl ApiClient {
         hash: Option<&str>,
         on_bytes: Option<ProgressFn>,
     ) -> CoreResult<UploadResponse> {
-        self.upload_photo_multipart_with_progress(
-            gallery_id, filename, file_path, size, hash, on_bytes,
-        )
-        .await
+        // Reject oversized files before opening, hashing or signing anything.
+        if size > MAX_UPLOAD_BYTES {
+            return Err(CoreError::InvalidData(format!(
+                "{filename} is larger than the 5 GB upload limit; skipped"
+            )));
+        }
+
+        // Preflight: fail early on empty, changing or invalid files. The handle
+        // is dropped here; the streams reopen it per attempt.
+        drop(open_upload_file(filename, file_path, size).await?);
+
+        // The caller usually passes the hash from the sync scan. Normalize to
+        // lower case so the server's deduplication matches.
+        let hash = match hash {
+            Some(value) if !value.is_empty() => value.to_ascii_lowercase(),
+            _ => crate::localfiles::hash_file(file_path).await?,
+        };
+
+        let mut last_error = None;
+        for _ in 0..MAX_DIRECT_ATTEMPTS {
+            let signed = match self.sign_photo(gallery_id, filename, size, &hash).await {
+                Ok(signed) => signed,
+                // No direct-upload route (old server): 404 without a known
+                // code, or 405. Only that case falls back; any real error is
+                // returned as-is.
+                Err(CoreError::Api { status, code, .. })
+                    if (status == 404 && code != "unknown_gallery") || status == 405 =>
+                {
+                    return self
+                        .upload_photo_multipart_with_progress(
+                            gallery_id,
+                            filename,
+                            file_path,
+                            size,
+                            Some(&hash),
+                            on_bytes,
+                        )
+                        .await;
+                }
+                Err(error) => return Err(error),
+            };
+
+            // Already known: the sign response *is* the photo.
+            if signed.get("unchanged").and_then(Value::as_bool) == Some(true) {
+                let mut response: UploadResponse = serde_json::from_value(signed)?;
+                response.unchanged = true;
+                return Ok(response);
+            }
+
+            // Direct uploads disabled/unavailable: use multipart.
+            if signed.get("direct").and_then(Value::as_bool) != Some(true) {
+                return self
+                    .upload_photo_multipart_with_progress(
+                        gallery_id,
+                        filename,
+                        file_path,
+                        size,
+                        Some(&hash),
+                        on_bytes,
+                    )
+                    .await;
+            }
+
+            let (url, path, headers) = direct_upload_target(&signed)?;
+            match self
+                .put_to_storage(&url, &headers, filename, file_path, size, on_bytes.clone())
+                .await
+            {
+                Ok(()) => {}
+                // A bad local file or bad headers cannot be fixed by retrying.
+                Err(error @ CoreError::InvalidData(_)) => return Err(error),
+                // Storage hiccup: get a fresh presigned URL and PUT again.
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            }
+
+            // `complete` moves the stored object into the gallery server-side,
+            // which can take minutes for a large video: it gets the upload
+            // response timeout, not the short JSON one. A timeout cannot be
+            // retried safely (the first request may still finish and register
+            // the photo), so it is returned and the next sync resolves it: sign
+            // will report the photo as unchanged if it did land.
+            //
+            // Other transient failures (a dropped connection, a 5xx) retry the
+            // same request in place; integrity/quota errors mean the stored
+            // object is unusable and force a full re-sign + re-PUT.
+            let mut complete_attempts = MAX_COMPLETE_ATTEMPTS;
+            loop {
+                match self.complete_photo(gallery_id, &path, size, &hash).await {
+                    Ok(response) => return Ok(response),
+                    Err(CompleteError::Timeout) => {
+                        return Err(CoreError::Network(format!(
+                            "the server did not answer within {} s after the upload",
+                            whole_secs(self.upload_response_timeout)
+                        )))
+                    }
+                    Err(CompleteError::Failed(error)) => {
+                        if let CoreError::Api { code, .. } = &error {
+                            if COMPLETE_RERUN_CODES.contains(&code.as_str()) {
+                                last_error = Some(error);
+                                break;
+                            }
+                        }
+                        let transient = matches!(&error, CoreError::Network(_))
+                            || matches!(&error, CoreError::Api { status, .. } if *status >= 500);
+                        // validation_error, unknown_gallery, not_member, 401...
+                        if !transient {
+                            return Err(error);
+                        }
+                        complete_attempts -= 1;
+                        if complete_attempts == 0 {
+                            return Err(error);
+                        }
+                        let attempt = MAX_COMPLETE_ATTEMPTS - complete_attempts;
+                        tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                    }
+                }
+            }
+        }
+
+        Err(last_error
+            .unwrap_or_else(|| CoreError::Other(format!("{filename} could not be uploaded"))))
+    }
+
+    /// `POST /api/v1/photos/sign`: asks whether the file is known and, if not,
+    /// for a presigned URL. Uses the JSON client: no bytes travel in the body.
+    async fn sign_photo(
+        &self,
+        gallery_id: &str,
+        filename: &str,
+        size: u64,
+        hash: &str,
+    ) -> CoreResult<Value> {
+        let response = self
+            .send(
+                Method::POST,
+                "/api/v1/photos/sign",
+                Some(serde_json::json!({
+                    "gallery_id": gallery_id,
+                    "filename": filename,
+                    "size": size,
+                    "hash": hash,
+                })),
+            )
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// `POST /api/v1/photos/complete`: registers the bytes already in storage.
+    /// `path` is the exact value returned by `sign`.
+    ///
+    /// Uses the long upload-response timeout because the server may spend
+    /// minutes moving the object into the gallery. The read is bounded too, so
+    /// a response that stops mid-body still honours the same deadline.
+    async fn complete_photo(
+        &self,
+        gallery_id: &str,
+        path: &str,
+        size: u64,
+        hash: &str,
+    ) -> Result<UploadResponse, CompleteError> {
+        let timeout = self.upload_response_timeout;
+        let response = self
+            .send_timed(
+                &self.upload_client,
+                Method::POST,
+                "/api/v1/photos/complete",
+                Some(serde_json::json!({
+                    "gallery_id": gallery_id,
+                    "path": path,
+                    "size": size,
+                    "hash": hash,
+                })),
+                timeout,
+            )
+            .await
+            .map_err(|failure| match failure {
+                SendFailure::Timeout => CompleteError::Timeout,
+                SendFailure::Error(error) => CompleteError::Failed(error),
+            })?;
+        let status = response.status().as_u16();
+        let text = match tokio::time::timeout(timeout, response.text()).await {
+            Ok(Ok(text)) => text,
+            Ok(Err(error)) => return Err(CompleteError::Failed(error.into())),
+            Err(_) => return Err(CompleteError::Timeout),
+        };
+        Self::decode_text(status, &text).map_err(CompleteError::Failed)
     }
 
     /// Upload a photo/video as a multipart form, reporting `(sent, total)`
@@ -939,6 +1293,298 @@ mod tests {
             left -= n;
         }
         path
+    }
+
+    /// Request path from the request line, e.g. `/api/v1/photos/sign`.
+    fn request_path(head: &str) -> &str {
+        head.lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or_default()
+    }
+
+    /// A `sign` response pointing the PUT back at the same fake server.
+    fn sign_body(base: &str, size: u64, hash: &str) -> String {
+        format!(
+            r#"{{"unchanged":false,"direct":true,"method":"PUT","url":"{base}/s3-tmp/x","headers":{{"Content-Type":"video/mp4"}},"path":"x","expires_in":3600,"size":{size},"hash":"{hash}"}}"#
+        )
+    }
+
+    fn upload_response_body(hash: &str, size: u64) -> String {
+        format!(
+            r#"{{"id":"1","filename":"clip.mp4","hash":"{hash}","size":{size},"version_count":1,"version_number":1}}"#
+        )
+    }
+
+    /// Read requests until no new connection arrives for `idle`, returning the
+    /// request paths seen. Used to prove that a call was not retried.
+    async fn accept_until_idle(
+        listener: &tokio::net::TcpListener,
+        idle: Duration,
+        mut paths: Vec<String>,
+    ) -> Vec<String> {
+        while let Ok(Ok((mut stream, _))) = tokio::time::timeout(idle, listener.accept()).await {
+            let (head, _) = read_head(&mut stream).await;
+            paths.push(request_path(&head).to_string());
+        }
+        paths
+    }
+
+    #[tokio::test]
+    async fn complete_times_out_with_the_upload_timeout_and_never_retries() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let hash = "a".repeat(64);
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_video(dir.path(), 1024);
+            let size = std::fs::metadata(&path).unwrap().len();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let server_base = base.clone();
+            let server_hash = hash.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                write_response(
+                    &mut stream,
+                    200,
+                    &sign_body(&server_base, size, &server_hash),
+                )
+                .await;
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                write_response(&mut stream, 200, "").await;
+
+                // The complete request is read but never answered. Keep it
+                // open and check that no retry arrives.
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (head, _) = read_head(&mut stream).await;
+                assert_eq!(request_path(&head), "/api/v1/photos/complete");
+                let paths = accept_until_idle(
+                    &listener,
+                    Duration::from_millis(1500),
+                    vec!["complete".to_string()],
+                )
+                .await;
+                drop(stream);
+                paths
+            });
+
+            let api = ApiClient::new(Some(&base), Some("tok".into()))
+                .unwrap()
+                .with_upload_timeouts(Duration::from_millis(200), Duration::from_millis(500));
+            let error = api
+                .upload_photo_with_progress("G123", "clip.mp4", &path, size, Some(&hash), None)
+                .await
+                .expect_err("an unanswered complete must fail");
+            assert!(
+                error.to_string().contains("did not answer"),
+                "unexpected error: {error}"
+            );
+            let paths = server.await.unwrap();
+            assert_eq!(paths, vec!["complete".to_string()], "complete was retried");
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn complete_retries_a_5xx_without_signing_or_uploading_again() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let hash = "a".repeat(64);
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_video(dir.path(), 1024);
+            let size = std::fs::metadata(&path).unwrap().len();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let body = upload_response_body(&hash, size);
+            let server_base = base.clone();
+            let server_hash = hash.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                write_response(
+                    &mut stream,
+                    200,
+                    &sign_body(&server_base, size, &server_hash),
+                )
+                .await;
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                write_response(&mut stream, 200, "").await;
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                write_response(&mut stream, 500, "{}").await;
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (head, _) = read_head(&mut stream).await;
+                assert_eq!(request_path(&head), "/api/v1/photos/complete");
+                write_response(&mut stream, 201, &body).await;
+            });
+
+            let api = ApiClient::new(Some(&base), Some("tok".into())).unwrap();
+            let response = api
+                .upload_photo_with_progress("G123", "clip.mp4", &path, size, Some(&hash), None)
+                .await
+                .expect("the second complete must succeed");
+            assert_eq!(response.version_count, Some(1));
+            server
+                .await
+                .expect("no additional sign or PUT after the failed complete");
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn complete_returns_a_validation_error_without_retrying() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let hash = "a".repeat(64);
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_video(dir.path(), 1024);
+            let size = std::fs::metadata(&path).unwrap().len();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let server_base = base.clone();
+            let server_hash = hash.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                write_response(
+                    &mut stream,
+                    200,
+                    &sign_body(&server_base, size, &server_hash),
+                )
+                .await;
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                write_response(&mut stream, 200, "").await;
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                write_response(
+                    &mut stream,
+                    422,
+                    r#"{"message":"The gallery id field is required.","code":"validation_error"}"#,
+                )
+                .await;
+
+                accept_until_idle(
+                    &listener,
+                    Duration::from_millis(1500),
+                    vec!["complete".to_string()],
+                )
+                .await
+            });
+
+            let api = ApiClient::new(Some(&base), Some("tok".into())).unwrap();
+            let error = api
+                .upload_photo_with_progress("G123", "clip.mp4", &path, size, Some(&hash), None)
+                .await
+                .expect_err("a validation error must be returned");
+            match &error {
+                CoreError::Api {
+                    status,
+                    code,
+                    message,
+                } => {
+                    assert_eq!(*status, 422);
+                    assert_eq!(code, "validation_error");
+                    assert_eq!(message, "The gallery id field is required.");
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+            let paths = server.await.unwrap();
+            assert_eq!(paths, vec!["complete".to_string()], "complete was retried");
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn complete_ignores_the_json_read_timeout() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let hash = "a".repeat(64);
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_video(dir.path(), 1024);
+            let size = std::fs::metadata(&path).unwrap().len();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let server_base = base.clone();
+            let server_hash = hash.clone();
+            let body = upload_response_body(&hash, size);
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                write_response(
+                    &mut stream,
+                    200,
+                    &sign_body(&server_base, size, &server_hash),
+                )
+                .await;
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                write_response(&mut stream, 200, "").await;
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                // Well past the JSON client's 200 ms read timeout: only a
+                // client without it can still receive this response.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                write_response(&mut stream, 201, &body).await;
+            });
+
+            let api = ApiClient::new(Some(&base), Some("tok".into()))
+                .unwrap()
+                .with_api_read_timeout(Duration::from_millis(200))
+                .with_upload_timeouts(Duration::from_millis(200), Duration::from_secs(3));
+            let response = api
+                .upload_photo_with_progress("G123", "clip.mp4", &path, size, Some(&hash), None)
+                .await
+                .expect("complete must not use the JSON read timeout");
+            assert_eq!(response.version_count, Some(1));
+            server.await.unwrap();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn the_api_read_timeout_still_applies_to_json_calls() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                write_response(&mut stream, 200, r#"{"email":"a@b.test"}"#).await;
+            });
+
+            let api = ApiClient::new(Some(&format!("http://{addr}")), Some("tok".into()))
+                .unwrap()
+                .with_api_read_timeout(Duration::from_millis(200));
+            let error = api.me().await.expect_err("a slow JSON call must time out");
+            assert!(
+                matches!(error, CoreError::Network(_)),
+                "unexpected error: {error:?}"
+            );
+            server.abort();
+        })
+        .await
+        .expect("test timed out");
     }
 
     #[tokio::test]
