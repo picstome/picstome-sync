@@ -87,7 +87,7 @@ jobs:
           gh release upload "${{ needs.prepare.outputs.tag }}" \
             target/universal-apple-darwin/release/bundle/dmg/*.dmg --clobber
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: picstome-sync-macos-universal-${{ github.sha }}
           path: target/universal-apple-darwin/release/bundle/dmg/*.dmg
@@ -126,7 +126,7 @@ jobs:
           done
           gh release upload "${{ needs.prepare.outputs.tag }}" "$UPLOAD_DIR"/* --clobber
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: picstome-sync-linux-${{ github.sha }}
           path: |
@@ -163,7 +163,7 @@ jobs:
           fi
           gh release upload "${{ needs.prepare.outputs.tag }}" "${FILES[@]}" --clobber
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: picstome-sync-windows-${{ github.sha }}
           path: |
