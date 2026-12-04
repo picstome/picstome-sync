@@ -1,7 +1,8 @@
 use std::io::SeekFrom;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
@@ -73,10 +74,27 @@ async fn open_upload_file(
 /// Transfers are *not* bounded by this: a 200 MB video on a slow uplink can
 /// legitimately take many minutes.
 pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// A transfer that receives no bytes for this long is considered dead. This is
+/// A download that receives no bytes for this long is considered dead. This is
 /// what catches a stalled connection without capping the total duration.
+///
+/// Note that reqwest's `read_timeout` is not an idle timer on the response
+/// body: the timer starts when the request is sent and is only reset once the
+/// response headers arrive. Uploading a large body can therefore exceed it
+/// before the server has replied, which is why uploads use a separate client
+/// without it plus their own watchdog (see [`UPLOAD_STALL_TIMEOUT`]).
 pub const TRANSFER_READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// An upload that has gone this long without hyper pulling a new chunk from
+/// disk is considered stalled. This tracks local progress (reads from the file
+/// plus whatever hyper can push into the socket), not bytes acknowledged by
+/// the server: a full socket buffer stops the reads and trips the timeout.
+pub const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// After the whole body has been handed to hyper, the request still has to
+/// drain hyper's and the kernel's buffers, and the server may spend a while
+/// hashing, validating and copying up to 500 MB to S3 before answering. A
+/// connection that dies during that phase is reported by this timeout, not by
+/// the stall timeout, which no longer applies once the body is complete.
+pub const UPLOAD_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Deserialize)]
 struct ErrorBody {
@@ -100,7 +118,34 @@ pub struct ApiClient {
     base_url: String,
     token: Arc<RwLock<Option<String>>>,
     client: Client,
+    /// Same as `client` but without `read_timeout`: uploads bound their own
+    /// sending and waiting phases with a watchdog instead.
+    upload_client: Client,
+    upload_stall_timeout: Duration,
+    upload_response_timeout: Duration,
     client_name: String,
+}
+
+/// Milliseconds elapsed since `start`, saturating into a `u64` used as the
+/// shared clock for the upload watchdog.
+fn millis_since(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The same as `millis_since`, for a known duration.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Whole seconds for a message, rounded up so a sub-second timeout never reads
+/// as "0 s".
+fn whole_secs(duration: Duration) -> u64 {
+    let secs = duration.as_secs();
+    if duration.subsec_nanos() > 0 {
+        secs.saturating_add(1)
+    } else {
+        secs
+    }
 }
 
 fn mime_for(filename: &str) -> &'static str {
@@ -133,20 +178,44 @@ impl ApiClient {
         // No client-wide `timeout`: it bounds the *whole* request, which made
         // every upload or download slower than 60 s fail (large RAW files and
         // videos on a home connection). JSON calls set a per-request timeout in
-        // `send`; transfers rely on `read_timeout` to detect a stall.
+        // `send`; downloads rely on `read_timeout` to detect a stall.
+        //
+        // Uploads cannot use `read_timeout` either: in reqwest it caps the time
+        // from sending the request until the response *headers* arrive, so a
+        // body that takes longer than 60 s to send (or a server that hashes and
+        // copies a large video before replying) fails before any byte is read.
+        // They get `upload_client`, without that limit, and a watchdog that
+        // separates the sending phase from the waiting-for-the-response phase.
         let client = Client::builder()
+            .user_agent(concat!("Picstome Sync/", env!("CARGO_PKG_VERSION")))
+            .default_headers(default_headers.clone())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(TRANSFER_READ_TIMEOUT)
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()?;
+        let upload_client = Client::builder()
             .user_agent(concat!("Picstome Sync/", env!("CARGO_PKG_VERSION")))
             .default_headers(default_headers)
             .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(TRANSFER_READ_TIMEOUT)
             .tcp_keepalive(Duration::from_secs(30))
             .build()?;
         Ok(Self {
             base_url,
             token: Arc::new(RwLock::new(token)),
             client,
+            upload_client,
+            upload_stall_timeout: UPLOAD_STALL_TIMEOUT,
+            upload_response_timeout: UPLOAD_RESPONSE_TIMEOUT,
             client_name: CLIENT_NAME.to_string(),
         })
+    }
+
+    /// Override the upload watchdog timeouts (used by tests with tiny values).
+    #[doc(hidden)]
+    pub fn with_upload_timeouts(mut self, stall: Duration, response: Duration) -> Self {
+        self.upload_stall_timeout = stall;
+        self.upload_response_timeout = response;
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -399,16 +468,6 @@ impl ApiClient {
         on_bytes: Option<ProgressFn>,
     ) -> CoreResult<UploadResponse> {
         let file = open_upload_file(filename, file_path, size).await?;
-        let mut sent = 0u64;
-        let stream = ReaderStream::with_capacity(file, UPLOAD_BUFFER_BYTES).inspect(move |chunk| {
-            if let (Ok(bytes), Some(report)) = (chunk, on_bytes.as_ref()) {
-                sent = sent.saturating_add(bytes.len() as u64);
-                report(sent, size);
-            }
-        });
-        let part = Part::stream_with_length(reqwest::Body::wrap_stream(stream), size)
-            .file_name(crate::sanitize::escape_header_value(filename))
-            .mime_str(mime_for(filename))?;
         // Send the size and hash of the bytes we are about to stream. The
         // server verifies both before creating a photo/version, so a truncated
         // or mutating upload is rejected instead of leaving a broken photo.
@@ -418,6 +477,31 @@ impl ApiClient {
             Some(value) if !value.is_empty() => value.to_string(),
             _ => crate::localfiles::hash_file(file_path).await?,
         };
+        let token = self.token().await;
+        // The watchdog clock starts once the request is prepared: hashing a
+        // large video must not count as a stalled upload.
+        let start = Instant::now();
+
+        let mut sent = 0u64;
+        let last_progress = Arc::new(AtomicU64::new(0));
+        let body_complete_at = Arc::new(AtomicU64::new(u64::MAX));
+        let stream_progress = Arc::clone(&last_progress);
+        let stream_complete = Arc::clone(&body_complete_at);
+        let stream = ReaderStream::with_capacity(file, UPLOAD_BUFFER_BYTES).inspect(move |chunk| {
+            let Ok(bytes) = chunk else { return };
+            sent = sent.saturating_add(bytes.len() as u64);
+            let now = millis_since(start);
+            stream_progress.store(now, Ordering::SeqCst);
+            if sent >= size {
+                stream_complete.store(now, Ordering::SeqCst);
+            }
+            if let Some(report) = on_bytes.as_ref() {
+                report(sent, size);
+            }
+        });
+        let part = Part::stream_with_length(reqwest::Body::wrap_stream(stream), size)
+            .file_name(crate::sanitize::escape_header_value(filename))
+            .mime_str(mime_for(filename))?;
         let form = Form::new()
             .text("gallery_id", gallery_id.to_string())
             .text("filename", filename.to_string())
@@ -425,12 +509,63 @@ impl ApiClient {
             .text("size", size.to_string())
             .part("file", part);
 
-        let mut request = self.client.post(self.url("/api/v1/photos")).multipart(form);
-        if let Some(token) = self.token().await {
+        let mut request = self
+            .upload_client
+            .post(self.url("/api/v1/photos"))
+            .multipart(form);
+        if let Some(token) = token {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await?;
-        Self::decode(response).await
+
+        let stall_timeout = self.upload_stall_timeout;
+        let response_timeout = self.upload_response_timeout;
+        let tick = Duration::from_secs(1)
+            .min(stall_timeout / 4)
+            .max(Duration::from_millis(1));
+        let mut interval = tokio::time::interval(tick);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // `interval` fires immediately once; skip it so the first check waits a
+        // full tick.
+        interval.tick().await;
+
+        let send = request.send();
+        tokio::pin!(send);
+        let response = loop {
+            tokio::select! {
+                biased;
+                result = &mut send => break result?,
+                _ = interval.tick() => {
+                    let now = millis_since(start);
+                    let complete_at = body_complete_at.load(Ordering::SeqCst);
+                    // "Progress" means hyper pulled a chunk from disk; once the
+                    // whole body has been read the remaining time belongs to
+                    // draining buffers and waiting for the server, so only the
+                    // response timeout can fail the upload.
+                    if complete_at != u64::MAX {
+                        if now.saturating_sub(complete_at) > millis(response_timeout) {
+                            return Err(CoreError::Network(format!(
+                                "the server did not answer within {} s after the upload",
+                                whole_secs(response_timeout)
+                            )));
+                        }
+                    } else if now.saturating_sub(last_progress.load(Ordering::SeqCst))
+                        > millis(stall_timeout)
+                    {
+                        return Err(CoreError::Network(format!(
+                            "upload stalled: no data sent for {} s",
+                            whole_secs(stall_timeout)
+                        )));
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(response_timeout, Self::decode(response)).await {
+            Ok(result) => result,
+            Err(_) => Err(CoreError::Network(format!(
+                "the server did not answer within {} s after the upload",
+                whole_secs(response_timeout)
+            ))),
+        }
     }
 
     pub async fn delete_photos(
@@ -581,5 +716,198 @@ mod tests {
         let raw = dir.path().join("photo.cr3");
         std::fs::write(&raw, b"raw-bytes").unwrap();
         assert!(open_upload_file("photo.cr3", &raw, 9).await.is_ok());
+    }
+
+    /// Minimal HTTP server helper: read the request head up to the blank line.
+    /// Returns the head plus any body bytes that arrived in the same read.
+    async fn read_head(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        loop {
+            let n = tokio::io::AsyncReadExt::read(stream, &mut tmp)
+                .await
+                .unwrap();
+            assert!(n > 0, "connection closed before the request headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos + 4]).to_string();
+                return (head, buf[pos + 4..].to_vec());
+            }
+        }
+    }
+
+    fn content_length(head: &str) -> usize {
+        head.lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0)
+    }
+
+    /// Read the request head and then discard the `Content-Length` body.
+    async fn discard_body(stream: &mut tokio::net::TcpStream, head: &str, rest: &[u8]) {
+        let expected = content_length(head);
+        let mut read = rest.len();
+        let mut tmp = [0u8; 64 * 1024];
+        while read < expected {
+            let n = tokio::io::AsyncReadExt::read(stream, &mut tmp)
+                .await
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            read += n;
+        }
+    }
+
+    /// Read the whole request (headers plus the `Content-Length` body) and
+    /// discard the body: no test needs its content, and buffering a large
+    /// video would waste memory.
+    async fn read_full_request(stream: &mut tokio::net::TcpStream) {
+        let (head, rest) = read_head(stream).await;
+        discard_body(stream, &head, &rest).await;
+    }
+
+    async fn write_response(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
+        let response = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tokio::io::AsyncWriteExt::write_all(stream, response.as_bytes())
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::flush(stream).await.unwrap();
+    }
+
+    fn write_video(dir: &std::path::Path, size: usize) -> std::path::PathBuf {
+        let path = dir.join("clip.mp4");
+        let chunk = vec![0u8; 1024 * 1024];
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut left = size;
+        while left > 0 {
+            let n = left.min(chunk.len());
+            std::io::Write::write_all(&mut file, &chunk[..n]).unwrap();
+            left -= n;
+        }
+        path
+    }
+
+    #[tokio::test]
+    async fn upload_waits_for_a_slow_server_response() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let hash = "a".repeat(64);
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_video(dir.path(), 1024);
+            let size = std::fs::metadata(&path).unwrap().len();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_hash = hash.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let body = format!(
+                    r#"{{"id":"1","filename":"clip.mp4","hash":"{server_hash}","size":{size},"version_count":1,"version_number":1}}"#
+                );
+                write_response(&mut stream, 201, &body).await;
+            });
+
+            let api = ApiClient::new(Some(&format!("http://{addr}")), Some("tok".into()))
+                .unwrap()
+                .with_upload_timeouts(Duration::from_millis(200), Duration::from_secs(3));
+            let response = api
+                .upload_photo("g1", "clip.mp4", &path, size, Some(&hash))
+                .await
+                .expect("a slow but responding server must succeed");
+            assert_eq!(response.id.as_deref(), Some("1"));
+            server.await.unwrap();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn upload_fails_when_the_server_never_answers() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let hash = "a".repeat(64);
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_video(dir.path(), 1024);
+            let size = std::fs::metadata(&path).unwrap().len();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                // Keep the socket open without answering.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                drop(stream);
+            });
+
+            let api = ApiClient::new(Some(&format!("http://{addr}")), Some("tok".into()))
+                .unwrap()
+                .with_upload_timeouts(Duration::from_millis(200), Duration::from_millis(500));
+            let error = api
+                .upload_photo("g1", "clip.mp4", &path, size, Some(&hash))
+                .await
+                .expect_err("an unanswered upload must fail");
+            assert!(
+                error.to_string().contains("did not answer"),
+                "unexpected error: {error}"
+            );
+            server.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    // The stall relies on the client's write blocking once the server's tiny
+    // receive buffer fills. Linux enforces the 4096-byte buffer closely; other
+    // kernels (notably Windows) may buffer far more, so the 32 MB body could
+    // finish and the upload would then wait for a response instead of stalling.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "depends on Linux TCP buffer limits"
+    )]
+    #[tokio::test]
+    async fn upload_fails_when_the_connection_stalls() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let hash = "a".repeat(64);
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_video(dir.path(), 32 * 1024 * 1024);
+            let size = std::fs::metadata(&path).unwrap().len();
+
+            // A tiny receive buffer makes the client's write stall once the
+            // window fills. The server reads the headers and then stops.
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(4096).unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = socket.listen(1).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_head(&mut stream).await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                drop(stream);
+            });
+
+            let api = ApiClient::new(Some(&format!("http://{addr}")), Some("tok".into()))
+                .unwrap()
+                .with_upload_timeouts(Duration::from_millis(300), Duration::from_secs(5));
+            let error = api
+                .upload_photo("g1", "clip.mp4", &path, size, Some(&hash))
+                .await
+                .expect_err("a stalled upload must fail");
+            assert!(
+                error.to_string().contains("stalled"),
+                "unexpected error: {error}"
+            );
+            server.abort();
+        })
+        .await
+        .expect("test timed out");
     }
 }
