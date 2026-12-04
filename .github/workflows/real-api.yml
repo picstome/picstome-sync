@@ -44,7 +44,8 @@ jobs:
   app:
     name: Tauri UI against real API
     needs: engine
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-26.04 (ubuntu-latest) has no webkit2gtk-driver package.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
