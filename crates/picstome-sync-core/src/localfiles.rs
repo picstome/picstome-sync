@@ -1047,10 +1047,15 @@ mod cache_tests {
         assert_eq!(stats.hashed, 1);
 
         // Same size and mtime, but a different file (replaced by a copy).
-        let mut changed = record.clone();
-        changed.inode = record.inode.map(|inode| inode.wrapping_add(1_000_000));
-        let (_, stats) = hash_with_cache(vec![changed], &cache).await;
-        assert_eq!(stats.hashed, 1);
+        // Only checked where `file_identity` reports an inode (Unix); on other
+        // platforms such as Windows it is `None`, so the cache tells files
+        // apart only by size and mtime.
+        if let Some(inode) = record.inode {
+            let mut changed = record.clone();
+            changed.inode = Some(inode.wrapping_add(1_000_000));
+            let (_, stats) = hash_with_cache(vec![changed], &cache).await;
+            assert_eq!(stats.hashed, 1);
+        }
 
         // Back to the untouched record: still cached.
         record.inode = cache.get("a.jpg").unwrap().inode;
