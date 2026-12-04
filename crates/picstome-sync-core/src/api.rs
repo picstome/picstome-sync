@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_LENGTH};
 use reqwest::multipart::{Form, Part};
 use reqwest::{Client, Method, Response};
 use serde::de::DeserializeOwned;
@@ -121,6 +121,9 @@ pub struct ApiClient {
     /// Same as `client` but without `read_timeout`: uploads bound their own
     /// sending and waiting phases with a watchdog instead.
     upload_client: Client,
+    /// Same as `upload_client` but without the JSON `Accept` default header:
+    /// presigned storage requests must not send it to S3.
+    storage_client: Client,
     upload_stall_timeout: Duration,
     upload_response_timeout: Duration,
     client_name: String,
@@ -167,6 +170,40 @@ fn mime_for(filename: &str) -> &'static str {
     }
 }
 
+/// Stream a file for a request body, recording when hyper pulls each chunk and
+/// reporting `(sent, total)` to `on_bytes`. Shared by the multipart upload and
+/// the presigned PUT.
+fn upload_body_stream(
+    file: tokio::fs::File,
+    size: u64,
+    start: Instant,
+    on_bytes: Option<ProgressFn>,
+    last_progress: Arc<AtomicU64>,
+    body_complete_at: Arc<AtomicU64>,
+) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> {
+    let mut sent = 0u64;
+    ReaderStream::with_capacity(file, UPLOAD_BUFFER_BYTES).inspect(move |chunk| {
+        let Ok(bytes) = chunk else { return };
+        sent = sent.saturating_add(bytes.len() as u64);
+        let now = millis_since(start);
+        last_progress.store(now, Ordering::SeqCst);
+        if sent >= size {
+            body_complete_at.store(now, Ordering::SeqCst);
+        }
+        if let Some(report) = on_bytes.as_ref() {
+            report(sent, size);
+        }
+    })
+}
+
+/// Extract the `<Message>` text from an S3 error XML body, if present.
+fn storage_error_message(body: &str) -> Option<String> {
+    let start = body.find("<Message>")? + "<Message>".len();
+    let end = body[start..].find("</Message>")? + start;
+    let message = body[start..end].trim();
+    (!message.is_empty()).then(|| message.to_string())
+}
+
 impl ApiClient {
     pub fn new(base_url: Option<&str>, token: Option<String>) -> CoreResult<Self> {
         let base_url = base_url
@@ -199,11 +236,17 @@ impl ApiClient {
             .connect_timeout(CONNECT_TIMEOUT)
             .tcp_keepalive(Duration::from_secs(30))
             .build()?;
+        let storage_client = Client::builder()
+            .user_agent(concat!("Picstome Sync/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()?;
         Ok(Self {
             base_url,
             token: Arc::new(RwLock::new(token)),
             client,
             upload_client,
+            storage_client,
             upload_stall_timeout: UPLOAD_STALL_TIMEOUT,
             upload_response_timeout: UPLOAD_RESPONSE_TIMEOUT,
             client_name: CLIENT_NAME.to_string(),
@@ -467,6 +510,23 @@ impl ApiClient {
         hash: Option<&str>,
         on_bytes: Option<ProgressFn>,
     ) -> CoreResult<UploadResponse> {
+        self.upload_photo_multipart_with_progress(
+            gallery_id, filename, file_path, size, hash, on_bytes,
+        )
+        .await
+    }
+
+    /// Upload a photo/video as a multipart form, reporting `(sent, total)`
+    /// bytes as the body is streamed.
+    pub async fn upload_photo_multipart_with_progress(
+        &self,
+        gallery_id: &str,
+        filename: &str,
+        file_path: &Path,
+        size: u64,
+        hash: Option<&str>,
+        on_bytes: Option<ProgressFn>,
+    ) -> CoreResult<UploadResponse> {
         let file = open_upload_file(filename, file_path, size).await?;
         // Send the size and hash of the bytes we are about to stream. The
         // server verifies both before creating a photo/version, so a truncated
@@ -482,23 +542,16 @@ impl ApiClient {
         // large video must not count as a stalled upload.
         let start = Instant::now();
 
-        let mut sent = 0u64;
         let last_progress = Arc::new(AtomicU64::new(0));
         let body_complete_at = Arc::new(AtomicU64::new(u64::MAX));
-        let stream_progress = Arc::clone(&last_progress);
-        let stream_complete = Arc::clone(&body_complete_at);
-        let stream = ReaderStream::with_capacity(file, UPLOAD_BUFFER_BYTES).inspect(move |chunk| {
-            let Ok(bytes) = chunk else { return };
-            sent = sent.saturating_add(bytes.len() as u64);
-            let now = millis_since(start);
-            stream_progress.store(now, Ordering::SeqCst);
-            if sent >= size {
-                stream_complete.store(now, Ordering::SeqCst);
-            }
-            if let Some(report) = on_bytes.as_ref() {
-                report(sent, size);
-            }
-        });
+        let stream = upload_body_stream(
+            file,
+            size,
+            start,
+            on_bytes,
+            Arc::clone(&last_progress),
+            Arc::clone(&body_complete_at),
+        );
         let part = Part::stream_with_length(reqwest::Body::wrap_stream(stream), size)
             .file_name(crate::sanitize::escape_header_value(filename))
             .mime_str(mime_for(filename))?;
@@ -517,6 +570,99 @@ impl ApiClient {
             request = request.bearer_auth(token);
         }
 
+        let response = self
+            .send_with_watchdog(request, start, last_progress, body_complete_at, false)
+            .await?;
+        match tokio::time::timeout(self.upload_response_timeout, Self::decode(response)).await {
+            Ok(result) => result,
+            Err(_) => Err(CoreError::Network(format!(
+                "the server did not answer within {} s after the upload",
+                whole_secs(self.upload_response_timeout)
+            ))),
+        }
+    }
+
+    /// PUT directly to a presigned storage URL (S3), streaming the file from
+    /// disk with the given headers and no multipart wrapper. A 2xx response is
+    /// success; anything else becomes a `storage_error`.
+    pub async fn put_to_storage(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        filename: &str,
+        file_path: &Path,
+        size: u64,
+        on_bytes: Option<ProgressFn>,
+    ) -> CoreResult<()> {
+        let file = open_upload_file(filename, file_path, size).await?;
+
+        let mut header_map = HeaderMap::new();
+        for (name, value) in headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| CoreError::InvalidData(format!("invalid header name: {name}")))?;
+            let value = HeaderValue::from_str(value).map_err(|_| {
+                CoreError::InvalidData(format!("invalid value for header {}", name.as_str()))
+            })?;
+            header_map.append(name, value);
+        }
+        // Sent explicitly so hyper does not fall back to chunked encoding,
+        // which S3 rejects on presigned PUTs. The body itself is streamed.
+        header_map.insert(CONTENT_LENGTH, HeaderValue::from(size));
+
+        let start = Instant::now();
+        let last_progress = Arc::new(AtomicU64::new(0));
+        let body_complete_at = Arc::new(AtomicU64::new(u64::MAX));
+        let stream = upload_body_stream(
+            file,
+            size,
+            start,
+            on_bytes,
+            Arc::clone(&last_progress),
+            Arc::clone(&body_complete_at),
+        );
+        let request = self
+            .storage_client
+            .put(url)
+            .headers(header_map)
+            .body(reqwest::Body::wrap_stream(stream));
+
+        let response = self
+            .send_with_watchdog(request, start, last_progress, body_complete_at, true)
+            .await?;
+
+        let status = response.status();
+        if status.is_success() {
+            // The body is irrelevant and reading it could block on a server
+            // that keeps the connection open; drop it unread.
+            drop(response);
+            return Ok(());
+        }
+        let text = match tokio::time::timeout(self.upload_response_timeout, response.text()).await {
+            Ok(Ok(text)) => text,
+            // Known status: never turn a read failure into a network error.
+            Ok(Err(_)) | Err(_) => String::new(),
+        };
+        let message = match storage_error_message(&text) {
+            Some(detail) => format!("HTTP {}: {detail}", status.as_u16()),
+            None => format!("HTTP {}", status.as_u16()),
+        };
+        Err(CoreError::Api {
+            status: status.as_u16(),
+            code: "storage_error".to_string(),
+            message,
+        })
+    }
+
+    /// Send a prepared request, failing if the body stops making progress or
+    /// the server takes too long to answer once the body is complete.
+    async fn send_with_watchdog(
+        &self,
+        request: reqwest::RequestBuilder,
+        start: Instant,
+        last_progress: Arc<AtomicU64>,
+        body_complete_at: Arc<AtomicU64>,
+        hide_url: bool,
+    ) -> CoreResult<Response> {
         let stall_timeout = self.upload_stall_timeout;
         let response_timeout = self.upload_response_timeout;
         let tick = Duration::from_secs(1)
@@ -530,10 +676,18 @@ impl ApiClient {
 
         let send = request.send();
         tokio::pin!(send);
-        let response = loop {
+        loop {
             tokio::select! {
                 biased;
-                result = &mut send => break result?,
+                result = &mut send => {
+                    // Storage URLs carry a signature: keep it out of errors.
+                    let error = if hide_url {
+                        result.map_err(|err| CoreError::from(err.without_url()))
+                    } else {
+                        result.map_err(CoreError::from)
+                    };
+                    break error;
+                }
                 _ = interval.tick() => {
                     let now = millis_since(start);
                     let complete_at = body_complete_at.load(Ordering::SeqCst);
@@ -558,13 +712,6 @@ impl ApiClient {
                     }
                 }
             }
-        };
-        match tokio::time::timeout(response_timeout, Self::decode(response)).await {
-            Ok(result) => result,
-            Err(_) => Err(CoreError::Network(format!(
-                "the server did not answer within {} s after the upload",
-                whole_secs(response_timeout)
-            ))),
         }
     }
 
@@ -819,7 +966,14 @@ mod tests {
                 .unwrap()
                 .with_upload_timeouts(Duration::from_millis(200), Duration::from_secs(3));
             let response = api
-                .upload_photo("g1", "clip.mp4", &path, size, Some(&hash))
+                .upload_photo_multipart_with_progress(
+                    "g1",
+                    "clip.mp4",
+                    &path,
+                    size,
+                    Some(&hash),
+                    None,
+                )
                 .await
                 .expect("a slow but responding server must succeed");
             assert_eq!(response.id.as_deref(), Some("1"));
@@ -851,7 +1005,14 @@ mod tests {
                 .unwrap()
                 .with_upload_timeouts(Duration::from_millis(200), Duration::from_millis(500));
             let error = api
-                .upload_photo("g1", "clip.mp4", &path, size, Some(&hash))
+                .upload_photo_multipart_with_progress(
+                    "g1",
+                    "clip.mp4",
+                    &path,
+                    size,
+                    Some(&hash),
+                    None,
+                )
                 .await
                 .expect_err("an unanswered upload must fail");
             assert!(
@@ -898,7 +1059,14 @@ mod tests {
                 .unwrap()
                 .with_upload_timeouts(Duration::from_millis(300), Duration::from_secs(5));
             let error = api
-                .upload_photo("g1", "clip.mp4", &path, size, Some(&hash))
+                .upload_photo_multipart_with_progress(
+                    "g1",
+                    "clip.mp4",
+                    &path,
+                    size,
+                    Some(&hash),
+                    None,
+                )
                 .await
                 .expect_err("a stalled upload must fail");
             assert!(
@@ -906,6 +1074,222 @@ mod tests {
                 "unexpected error: {error}"
             );
             server.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    /// Read the whole request: headers plus the full `Content-Length` body.
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        let (head, mut body) = read_head(stream).await;
+        let expected = content_length(&head);
+        let mut tmp = [0u8; 64 * 1024];
+        while body.len() < expected {
+            let n = tokio::io::AsyncReadExt::read(stream, &mut tmp)
+                .await
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        (head, body)
+    }
+
+    fn header_value(head: &str, name: &str) -> Option<String> {
+        head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    }
+
+    #[tokio::test]
+    async fn put_to_storage_sends_the_file_and_signed_headers() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("clip.mp4");
+            let content: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&path, &content).unwrap();
+            let size = content.len() as u64;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let expected = content.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (head, body) = read_request(&mut stream).await;
+                assert!(
+                    head.starts_with("PUT /bucket/key?sig=abc HTTP/1.1"),
+                    "unexpected request line: {head}"
+                );
+                assert_eq!(
+                    header_value(&head, "content-type").as_deref(),
+                    Some("video/mp4")
+                );
+                assert_eq!(header_value(&head, "x-amz-acl").as_deref(), Some("private"));
+                assert!(header_value(&head, "authorization").is_none());
+                // reqwest always adds its own wildcard Accept; the point is
+                // that the storage client must not send `Accept: application/json`.
+                assert_ne!(
+                    header_value(&head, "accept").as_deref(),
+                    Some("application/json")
+                );
+                assert!(header_value(&head, "transfer-encoding").is_none());
+                assert_eq!(content_length(&head), expected.len());
+                assert_eq!(body, expected, "the PUT body must match the file");
+                write_response(&mut stream, 200, "").await;
+            });
+
+            let api = ApiClient::new(Some(&format!("http://{addr}")), Some("tok".into()))
+                .unwrap()
+                .with_upload_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+            let last = Arc::new(AtomicU64::new(0));
+            let total = Arc::new(AtomicU64::new(0));
+            let seen = Arc::clone(&last);
+            let seen_total = Arc::clone(&total);
+            let on_bytes: ProgressFn = Arc::new(move |sent, all| {
+                seen.store(sent, Ordering::SeqCst);
+                seen_total.store(all, Ordering::SeqCst);
+            });
+            let headers = vec![
+                ("Content-Type".to_string(), "video/mp4".to_string()),
+                ("x-amz-acl".to_string(), "private".to_string()),
+            ];
+            api.put_to_storage(
+                &format!("http://{addr}/bucket/key?sig=abc"),
+                &headers,
+                "clip.mp4",
+                &path,
+                size,
+                Some(on_bytes),
+            )
+            .await
+            .expect("a 2xx PUT must succeed");
+            assert_eq!(last.load(Ordering::SeqCst), size);
+            assert_eq!(total.load(Ordering::SeqCst), size);
+            server.await.unwrap();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn put_to_storage_does_not_wait_for_a_success_body() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_video(dir.path(), 1024);
+            let size = std::fs::metadata(&path).unwrap().len();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                // Promise a body that never arrives and keep the socket open.
+                let response = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
+                tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes())
+                    .await
+                    .unwrap();
+                tokio::io::AsyncWriteExt::flush(&mut stream).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                drop(stream);
+            });
+
+            let api = ApiClient::new(Some(&format!("http://{addr}")), Some("tok".into()))
+                .unwrap()
+                .with_upload_timeouts(Duration::from_secs(2), Duration::from_secs(2));
+            api.put_to_storage(
+                &format!("http://{addr}/bucket/key"),
+                &[],
+                "clip.mp4",
+                &path,
+                size,
+                None,
+            )
+            .await
+            .expect("a 2xx PUT must succeed without reading the body");
+            server.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn put_to_storage_reports_s3_error_message() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_video(dir.path(), 1024);
+            let size = std::fs::metadata(&path).unwrap().len();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                let body = "<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>";
+                write_response(&mut stream, 403, body).await;
+            });
+
+            let api = ApiClient::new(Some(&format!("http://{addr}")), Some("tok".into()))
+                .unwrap()
+                .with_upload_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+            let error = api
+                .put_to_storage(
+                    &format!("http://{addr}/bucket/key"),
+                    &[],
+                    "clip.mp4",
+                    &path,
+                    size,
+                    None,
+                )
+                .await
+                .expect_err("a 403 PUT must fail");
+            match &error {
+                CoreError::Api {
+                    status,
+                    code,
+                    message,
+                } => {
+                    assert_eq!(*status, 403);
+                    assert_eq!(code, "storage_error");
+                    assert!(
+                        message.contains("Request has expired"),
+                        "unexpected message: {message}"
+                    );
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+            server.await.unwrap();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn put_to_storage_rejects_invalid_headers_without_a_request() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_video(dir.path(), 1024);
+            let size = std::fs::metadata(&path).unwrap().len();
+
+            let api = ApiClient::new(Some("http://127.0.0.1:1"), None).unwrap();
+            let headers = vec![("x-amz-acl".to_string(), "bad\nvalue".to_string())];
+            let error = api
+                .put_to_storage(
+                    "http://127.0.0.1:1/bucket/key",
+                    &headers,
+                    "clip.mp4",
+                    &path,
+                    size,
+                    None,
+                )
+                .await
+                .expect_err("an invalid header must fail before sending");
+            assert!(
+                matches!(error, CoreError::InvalidData(_)),
+                "unexpected error: {error:?}"
+            );
         })
         .await
         .expect("test timed out");
