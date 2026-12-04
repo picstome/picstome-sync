@@ -40,7 +40,8 @@ jobs:
       matrix:
         include:
           - name: linux
-            os: ubuntu-latest
+            # Pinned: the bundles link against the build host's glibc; ubuntu-latest (26.04) would make them unusable on 24.04.
+            os: ubuntu-24.04
             args: ""
           - name: macos-universal
             os: macos-15-intel
