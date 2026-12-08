@@ -199,28 +199,48 @@ def click(session, selector):
     assert ok, f"nothing to click at {selector}"
 
 
-def _choose(session, selector, value):
+def _choose(session, selector):
     ok = ui(
         session,
         """
-        const select = document.querySelector(%s);
-        if (!select) { done(false); } else {
-          select.value = %s;
-          select.dispatchEvent(new Event('change', { bubbles: true }));
-          done(select.value === %s);
+        const button = document.querySelector(%s);
+        if (!button) { done(false); } else {
+          button.click();
+          done(true);
         }
         """
-        % (json.dumps(selector), json.dumps(value), json.dumps(value)),
+        % json.dumps(selector),
     )
-    assert ok, f"could not choose {value} in {selector}"
+    assert ok, f"could not press {selector}"
+
+
+def open_group(session, group):
+    """Expand a group's rows (they start collapsed) before choosing in it."""
+    ui(
+        session,
+        """
+        const toggle = document.querySelector('button.review-rows-toggle[data-toggle=%s]');
+        if (toggle && toggle.getAttribute('aria-expanded') === 'false') toggle.click();
+        done(true);
+        """
+        % json.dumps(group),
+    )
 
 
 def set_row(session, group, row_id, value):
-    _choose(session, f'select[data-group="{group}"][data-id="{row_id}"]', value)
+    open_group(session, group)
+    _choose(
+        session,
+        f'button.review-choice[data-group="{group}"][data-id="{row_id}"][data-choice="{value}"]',
+    )
 
 
 def set_group(session, group, value):
-    _choose(session, f'select.review-all[data-group="{group}"]', value)
+    open_group(session, group)
+    _choose(
+        session,
+        f'button.review-all[data-group="{group}"][data-choice="{value}"]',
+    )
 
 
 def screenshot(session, name):
@@ -252,7 +272,8 @@ def screenshot(session, name):
 def has_group(session, group):
     return ui(
         session,
-        "done(Boolean(document.querySelector('select.review-all[data-group=\"%s\"]')));" % group,
+        "done(Boolean(document.querySelector('button.review-rows-toggle[data-toggle=\"%s\"]')));"
+        % group,
     )
 
 

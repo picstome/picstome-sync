@@ -1460,7 +1460,10 @@ button.danger:hover {
     color: var(--graphite);
 }
 
+/* Never shrink: a column flex child with overflow:hidden gets a minimum
+   height of 0, so dozens of files collapsed into invisible slivers. */
 .report-file {
+    flex: 0 0 auto;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1883,6 +1886,20 @@ input[type="radio"]:focus-visible {
     font-size: 20px;
 }
 
+.review-head {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.review-head-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 16px;
+    flex-wrap: wrap;
+}
+
 .review-groups {
     display: flex;
     flex-direction: column;
@@ -1913,7 +1930,8 @@ input[type="radio"]:focus-visible {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 10px 12px;
 }
 
 .review-group-head h3 {
@@ -1932,6 +1950,126 @@ input[type="radio"]:focus-visible {
     font-size: 11px;
 }
 
+.review-group-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.review-group-name {
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--graphite);
+}
+
+/* The reveal control sits at the end of the "Set all" bar: the group-wide
+   action stays visible, only the rows below fold away. */
+.review-rows-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 25px;
+    margin-left: auto;
+    padding: 0 9px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--pine);
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.review-rows-toggle:hover {
+    background: rgba(255, 255, 255, 0.8);
+    color: var(--pine-dark);
+    transform: none;
+}
+
+.review-chevron {
+    flex: 0 0 auto;
+    color: var(--pine);
+    font-size: 11px;
+    transition: transform 120ms ease;
+}
+
+.review-rows-toggle[aria-expanded="true"] .review-chevron {
+    transform: rotate(90deg);
+}
+
+.review-group-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    margin-left: auto;
+}
+
+.review-group-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.review-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 1px 4px 1px 8px;
+    border-radius: 999px;
+    background: var(--surface-muted);
+    color: var(--pine);
+    font-size: 10.5px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.review-chip-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: rgba(49, 109, 97, 0.14);
+    font-size: 10px;
+    font-weight: 700;
+}
+
+.review-chip.tone-later {
+    background: rgba(111, 106, 107, 0.08);
+    color: var(--muted);
+}
+
+.review-chip.tone-later .review-chip-count {
+    background: rgba(111, 106, 107, 0.14);
+}
+
+.review-chip.tone-ignore {
+    background: rgba(50, 47, 48, 0.07);
+    color: var(--graphite);
+}
+
+.review-chip.tone-ignore .review-chip-count {
+    background: rgba(50, 47, 48, 0.12);
+}
+
+.review-chip.tone-trash,
+.review-chip.tone-trash_raw,
+.review-chip.tone-delete {
+    background: var(--update-bg);
+    color: var(--update-text);
+}
+
+.review-chip.tone-trash .review-chip-count,
+.review-chip.tone-trash_raw .review-chip-count,
+.review-chip.tone-delete .review-chip-count {
+    background: rgba(238, 105, 88, 0.18);
+}
+
 .review-rows {
     display: flex;
     flex-direction: column;
@@ -1941,7 +2079,8 @@ input[type="radio"]:focus-visible {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
+    flex-wrap: wrap;
+    gap: 6px 14px;
     padding: 7px 0;
     border-top: 1px solid rgba(49, 109, 97, 0.08);
 }
@@ -1952,6 +2091,7 @@ input[type="radio"]:focus-visible {
 
 .review-row-text {
     display: flex;
+    flex: 1 1 210px;
     flex-direction: column;
     gap: 1px;
     min-width: 0;
@@ -1980,11 +2120,195 @@ input[type="radio"]:focus-visible {
     text-decoration: line-through;
 }
 
-.review-row.choice-trash .review-select,
-.review-row.choice-trash_raw .review-select,
-.review-row.choice-delete .review-select {
+/* Choices are buttons, not a dropdown: what the photographer can do is
+   visible at a glance and the chosen one is filled. */
+.review-choices {
+    display: flex;
+    flex: 0 0 auto;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    margin-left: auto;
+}
+
+button.review-choice {
+    min-height: 28px;
+    padding: 0 11px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    background: #ffffff;
+    color: var(--graphite);
+    box-shadow: none;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+button.review-choice:hover {
+    border-color: var(--pine);
+    background: var(--surface-muted);
+    color: var(--pine);
+    transform: none;
+}
+
+/* The current row choice: a light tint with a tick. The solid accent is
+   reserved for the group-wide "Set all" buttons below. */
+button.review-choice.is-on {
+    border-color: var(--pine);
+    background: rgba(49, 109, 97, 0.12);
+    color: var(--pine);
+}
+
+button.review-choice.is-on::before {
+    content: "✓";
+    margin-right: 4px;
+    font-weight: 700;
+}
+
+button.review-choice.tone-later.is-on {
+    border-color: var(--line-strong);
+    background: var(--surface-muted);
+    color: var(--pine);
+}
+
+button.review-choice.tone-ignore.is-on {
+    border-color: var(--graphite);
+    background: rgba(50, 47, 48, 0.08);
+    color: var(--graphite);
+}
+
+button.review-choice.tone-trash,
+button.review-choice.tone-trash_raw,
+button.review-choice.tone-delete {
     border-color: var(--update-border);
     color: var(--update-text);
+}
+
+button.review-choice.tone-trash.is-on,
+button.review-choice.tone-trash_raw.is-on,
+button.review-choice.tone-delete.is-on {
+    border-color: var(--update-text);
+    background: var(--update-bg);
+    color: var(--update-text);
+}
+
+button.review-choice.is-on:hover {
+    border-color: var(--pine-dark);
+    background: rgba(49, 109, 97, 0.18);
+    color: var(--pine-dark);
+}
+
+button.review-choice.tone-later.is-on:hover {
+    border-color: var(--line-strong);
+    background: var(--surface-muted);
+    color: var(--pine);
+}
+
+button.review-choice.tone-ignore.is-on:hover {
+    border-color: var(--graphite);
+    background: rgba(50, 47, 48, 0.12);
+    color: var(--graphite);
+}
+
+button.review-choice.tone-trash.is-on:hover,
+button.review-choice.tone-trash_raw.is-on:hover,
+button.review-choice.tone-delete.is-on:hover {
+    border-color: var(--update-text);
+    background: var(--update-bg);
+    color: var(--update-text);
+}
+
+/* "Set all" is the group-wide control: a quiet bar where the shared choice
+   carries the solid accent, so rows can stay light. */
+.review-setall {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 8px;
+    border-radius: 9px;
+    background: var(--surface-muted);
+}
+
+.review-all-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+}
+
+.review-all-label {
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 700;
+}
+
+button.review-all {
+    min-height: 25px;
+    padding: 0 9px;
+    background: transparent;
+    color: var(--muted);
+    font-weight: 600;
+}
+
+button.review-all:hover {
+    background: rgba(255, 255, 255, 0.65);
+    color: var(--pine);
+}
+
+button.review-all.is-on {
+    border-color: var(--pine);
+    background: var(--pine);
+    color: #ffffff;
+}
+
+button.review-all.is-on::before {
+    content: none;
+}
+
+button.review-all.tone-later.is-on {
+    border-color: var(--line-strong);
+    background: #ffffff;
+    color: var(--pine);
+}
+
+button.review-all.tone-ignore.is-on {
+    border-color: var(--graphite);
+    background: var(--graphite);
+    color: #ffffff;
+}
+
+button.review-all.tone-trash.is-on,
+button.review-all.tone-trash_raw.is-on,
+button.review-all.tone-delete.is-on {
+    border-color: var(--update-text);
+    background: var(--update-text);
+    color: #ffffff;
+}
+
+button.review-all.is-on:hover {
+    border-color: var(--pine-dark);
+    background: var(--pine-dark);
+    color: #ffffff;
+}
+
+button.review-all.tone-later.is-on:hover {
+    border-color: var(--line-strong);
+    background: #ffffff;
+    color: var(--pine);
+}
+
+button.review-all.tone-ignore.is-on:hover {
+    border-color: var(--graphite);
+    background: var(--graphite);
+    color: #ffffff;
+}
+
+button.review-all.tone-trash.is-on:hover,
+button.review-all.tone-trash_raw.is-on:hover,
+button.review-all.tone-delete.is-on:hover {
+    border-color: var(--update-text);
+    background: var(--update-text);
+    color: #ffffff;
 }
 
 .review-select {
@@ -2007,8 +2331,14 @@ input[type="radio"]:focus-visible {
     outline-offset: 1px;
 }
 
-.review-all {
-    color: var(--muted);
+/* The RAW question gets its own highlighted card at the top of the review. */
+.review-group.raw-decision {
+    border-color: var(--line-strong);
+    background: linear-gradient(135deg, rgba(198, 216, 175, 0.28), #ffffff 65%);
+}
+
+.review-group.raw-decision .hint {
+    margin: 0;
 }
 
 .review-note {

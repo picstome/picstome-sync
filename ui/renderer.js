@@ -83,6 +83,7 @@ const state = {
         message: "",
         confirmLabel: "",
         altLabel: "",
+        cancelLabel: "",
         danger: true,
         resolve: null,
     },
@@ -203,6 +204,7 @@ const els = {
     review: document.getElementById("review"),
     reviewTitle: document.getElementById("reviewTitle"),
     reviewHint: document.getElementById("reviewHint"),
+    btnReviewToggleAll: document.getElementById("btnReviewToggleAll"),
     reviewGroups: document.getElementById("reviewGroups"),
     reviewBar: document.getElementById("reviewBar"),
     reviewSummary: document.getElementById("reviewSummary"),
@@ -2213,6 +2215,7 @@ function renderConfirm() {
     els.btnConfirmOk.className = modal.danger ? "danger" : "primary";
     els.btnConfirmAlt.textContent = modal.altLabel;
     els.btnConfirmAlt.classList.toggle("hidden", !modal.altLabel);
+    els.btnConfirmCancel.textContent = modal.cancelLabel || state.strings?.cancel || "Cancel";
 }
 
 /** Close the dialog and answer `"confirm"`, `"alt"` or `null` (cancelled). */
@@ -2225,6 +2228,7 @@ function settleConfirm(choice) {
         message: "",
         confirmLabel: "",
         altLabel: "",
+        cancelLabel: "",
         danger: true,
         resolve: null,
     };
@@ -2236,10 +2240,28 @@ function settleConfirm(choice) {
  * Ask the photographer to choose. Resolves `"confirm"` for the main button,
  * `"alt"` for the optional second action and `null` when cancelled.
  */
-function askChoice({ kind = "", title, message, confirmLabel, altLabel = "", danger = true }) {
+function askChoice({
+    kind = "",
+    title,
+    message,
+    confirmLabel,
+    altLabel = "",
+    cancelLabel = "",
+    danger = true,
+}) {
     if (state.confirm.resolve) settleConfirm(null);
     return new Promise((resolve) => {
-        state.confirm = { open: true, kind, title, message, confirmLabel, altLabel, danger, resolve };
+        state.confirm = {
+            open: true,
+            kind,
+            title,
+            message,
+            confirmLabel,
+            altLabel,
+            cancelLabel,
+            danger,
+            resolve,
+        };
         renderConfirm();
     });
 }
@@ -2545,6 +2567,9 @@ function starsText(stars) {
 /** Rows shown per group before "Show all". */
 const REVIEW_PREVIEW_ROWS = 8;
 
+/** Plan whose RAW question was already opened; it is not asked twice. */
+let rawPromptedPlan = null;
+
 /** Label of a row choice. */
 function reviewOptionLabel(group, option, s) {
     const labels = {
@@ -2590,6 +2615,9 @@ function newReview(galleryId, plan) {
         favouriteIds: new Set((ratings.needsRating || []).map((item) => item.id)),
         favouritesStars: null,
         massConfirm: "",
+        /** Groups the photographer has opened; they start collapsed. */
+        open: {},
+        /** Groups showing every row instead of the first preview rows. */
         expanded: {},
     };
 }
@@ -2703,34 +2731,109 @@ function reviewDeletes(review) {
     return Object.values(review.choices.localDeleted).filter((choice) => choice === "delete").length;
 }
 
-/** A `<select>` with the choices of a row (or of a whole group). */
-function reviewSelect(group, options, value, s, extraClass = "") {
-    const select = el("select", `review-select ${extraClass}`.trim());
+/**
+ * The choices of a row (or of a whole group) as visible buttons. Every
+ * option is on screen, so choosing never means opening a dropdown; the
+ * current one is filled.
+ */
+function reviewChoices(group, options, value, s, { id = "", all = false } = {}) {
+    const wrap = el("div", all ? "review-all-wrap" : "review-choices");
     for (const option of options) {
-        const node = el("option", "", reviewOptionLabel(group, option, s));
-        node.value = option;
-        node.selected = option === value;
-        select.appendChild(node);
+        const choice = reviewOptionLabel(group, option, s);
+        const button = el(
+            "button",
+            `review-choice${all ? " review-all" : ""} tone-${option}${option === value ? " is-on" : ""}`,
+            choice,
+        );
+        button.type = "button";
+        button.dataset.group = group;
+        button.dataset.choice = option;
+        if (id) button.dataset.id = id;
+        button.setAttribute("aria-pressed", String(option === value));
+        wrap.appendChild(button);
     }
-    return select;
+    return wrap;
 }
 
+/** "Subir · 3", "Más tarde · 1": the group at a glance while collapsed. */
+function reviewGroupSummary(review, group, s) {
+    const counts = new Map();
+    for (const item of group.items) {
+        const choice = review.choices[group.key]?.[group.id(item)];
+        if (!choice) continue;
+        counts.set(choice, (counts.get(choice) || 0) + 1);
+    }
+    const order = group.options || [];
+    return [...counts.entries()]
+        .sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]))
+        .map(([choice, n]) => {
+            const chip = el(
+                "span",
+                `review-chip tone-${choice}`,
+                reviewOptionLabel(group.key, choice, s),
+            );
+            chip.appendChild(el("span", "review-chip-count", String(n)));
+            return chip;
+        });
+}
+
+/** The one choice every row shares, or "" when the group is mixed. */
+function reviewCommonChoice(review, group) {
+    let shared;
+    for (const item of group.items) {
+        const choice = review.choices[group.key]?.[group.id(item)];
+        if (shared === undefined) shared = choice;
+        else if (choice !== shared) return "";
+    }
+    return shared || "";
+}
+
+/**
+ * One collapsible group. The header and the group-wide "Set all" bar stay
+ * visible; only the individual rows fold away behind "Review rows".
+ */
 function renderReviewGroup(review, group, s) {
     const section = el("section", `review-group ${group.tone || ""}`.trim());
     section.dataset.group = group.key;
+    const open = Boolean(review.open[group.key]);
+
     const head = el("div", "review-group-head");
-    const title = el("h3", "", group.title);
-    title.appendChild(el("span", "review-count", String(group.items.length)));
-    const all = reviewSelect(group.key, group.options, "", s, "review-all");
-    all.insertBefore(el("option", "", s.reviewSetAll), all.firstChild);
-    all.firstChild.value = "";
-    all.firstChild.selected = true;
-    all.dataset.group = group.key;
-    head.append(title, all);
+    const title = el("div", "review-group-title");
+    title.append(
+        el("span", "review-group-name", group.title),
+        el("span", "review-count", String(group.items.length)),
+    );
+    head.appendChild(title);
+    // A shared choice is already visible in the "Set all" bar; when the rows
+    // disagree, the chips explain the mix without opening them.
+    const common = reviewCommonChoice(review, group);
+    if (!common) {
+        const summary = el("div", "review-group-summary");
+        summary.append(...reviewGroupSummary(review, group, s));
+        head.appendChild(summary);
+    }
     section.appendChild(head);
 
-    if (group.key === "uploads") renderRawChoice(review, section, s);
-    if (group.key === "ratings") renderFavouriteStars(review, section, s);
+    const body = el("div", "review-group-body");
+    body.id = `review-body-${group.key}`;
+    if (!open) body.classList.add("hidden");
+
+    const allWrap = el("div", "review-setall");
+    allWrap.appendChild(el("span", "review-all-label", s.reviewSetAll));
+    allWrap.appendChild(reviewChoices(group.key, group.options, common, s, { all: true }));
+    const rowsToggle = el("button", "review-rows-toggle");
+    rowsToggle.type = "button";
+    rowsToggle.dataset.toggle = group.key;
+    rowsToggle.setAttribute("aria-expanded", String(open));
+    rowsToggle.setAttribute("aria-controls", body.id);
+    rowsToggle.append(
+        icon("chevron", "review-chevron"),
+        el("span", "", open ? s.reviewCloseFiles : s.reviewOpenFiles),
+    );
+    allWrap.appendChild(rowsToggle);
+    section.appendChild(allWrap);
+
+    if (group.key === "ratings") renderFavouriteStars(review, body, s);
 
     const expanded = review.expanded[group.key];
     const visible = expanded ? group.items : group.items.slice(0, REVIEW_PREVIEW_ROWS);
@@ -2743,41 +2846,37 @@ function renderReviewGroup(review, group, s) {
         text.append(el("span", "review-row-name", group.name(item)));
         const meta = group.meta(item);
         if (meta) text.append(el("span", "review-row-meta", meta));
-        const select = reviewSelect(group.key, (group.rowOptions || (() => group.options))(item), choice, s);
-        select.dataset.group = group.key;
-        select.dataset.id = id;
-        row.append(text, select);
+        const options = (group.rowOptions || (() => group.options))(item);
+        row.append(text, reviewChoices(group.key, options, choice, s, { id }));
         list.appendChild(row);
     }
-    section.appendChild(list);
+    body.appendChild(list);
     if (!expanded && group.items.length > visible.length) {
         const more = el("button", "list-toggle", fmt(s.showAll, { n: group.items.length }));
         more.type = "button";
         more.dataset.expand = group.key;
-        section.appendChild(more);
+        body.appendChild(more);
     }
+    section.appendChild(body);
+    // The mass-delete guard stays visible even if the rows are folded away:
+    // it is what keeps Apply disabled until typed.
     if (group.key === "localDeleted") renderMassDeleteGuard(review, section, s);
     return section;
 }
 
-/** "N photos have a RAW file. Upload: JPEG only / JPEG + RAW". */
-function renderRawChoice(review, section, s) {
+/** The RAW question, at the top of the review and with a button to answer it. */
+function renderRawDecision(review, s) {
     const plan = review.plan;
-    if (plan.rawDecisionNeeded > 0) {
-        const box = el("div", "review-note raw-choice");
-        box.append(el("span", "", fmt(s.firstSyncRawTitle, { n: plan.rawDecisionNeeded })));
-        for (const [mode, label] of [["jpeg_only", s.rawJpegOnly], ["jpeg_and_raw", s.rawJpegAndRaw]]) {
-            const button = el("button", "secondary small", label);
-            button.type = "button";
-            button.dataset.rawMode = mode;
-            box.appendChild(button);
-        }
-        box.appendChild(el("p", "hint", s.firstSyncRawHint));
-        section.appendChild(box);
-    }
-    if (plan.rawKeptLocal?.length) {
-        section.appendChild(el("p", "hint review-note", fmt(s.rawKeptLocal, { n: plan.rawKeptLocal.length })));
-    }
+    if (!plan.rawDecisionNeeded) return null;
+    const section = el("section", "review-group raw-decision");
+    const head = el("div", "review-group-head");
+    const title = el("h3", "", fmt(s.rawDecisionTitle, { n: plan.rawDecisionNeeded }));
+    const button = el("button", "primary small", s.rawChooseNow);
+    button.type = "button";
+    button.dataset.rawChoose = "1";
+    head.append(title, button);
+    section.append(head, el("p", "hint", s.rawDecisionMessage));
+    return section;
 }
 
 /** Typed confirmation when the review deletes a large share in Picstome. */
@@ -2917,9 +3016,17 @@ function renderReview() {
     const plan = review.plan;
     els.reviewTitle.textContent = s.reviewTitle;
     els.reviewHint.textContent = plan.firstSync ? s.reviewFirstSyncHint : s.reviewHint;
-    const nodes = reviewGroups(review, s)
-        .filter((group) => group.items.length > 0 || (group.key === "uploads" && plan.rawDecisionNeeded > 0))
-        .map((group) => renderReviewGroup(review, group, s));
+    const groups = reviewGroups(review, s).filter((group) => group.items.length > 0);
+    const allOpen = groups.length > 0 && groups.every((group) => review.open[group.key]);
+    els.btnReviewToggleAll.classList.toggle("hidden", groups.length < 2);
+    els.btnReviewToggleAll.textContent = allOpen ? s.reviewCollapseAll : s.reviewExpandAll;
+    const nodes = [];
+    const rawDecision = renderRawDecision(review, s);
+    if (rawDecision) nodes.push(rawDecision);
+    nodes.push(...groups.map((group) => renderReviewGroup(review, group, s)));
+    if (plan.rawKeptLocal?.length) {
+        nodes.push(el("p", "hint raw-kept", fmt(s.rawKeptLocal, { n: plan.rawKeptLocal.length })));
+    }
     const notes = renderReviewNotes(plan, s);
     if (notes) nodes.push(notes);
     const editedResult = renderEditedResult(s);
@@ -2967,6 +3074,36 @@ function showPlan(galleryId, plan) {
     state.review = hasWork ? newReview(galleryId, plan) : null;
     state.report = hasWork ? null : inSyncReport(galleryId);
     state.editedResult = null;
+    // The RAW question decides what the upload rows even contain, so ask it
+    // up front instead of leaving a group that looks empty.
+    if (state.review && galleryId === state.currentGalleryId) offerRawDecision(plan);
+}
+
+/**
+ * Ask once per plan what to upload for photos that have a RAW file. The
+ * dialog is also reachable later from the top card of the review.
+ */
+function offerRawDecision(plan, force = false) {
+    if (!plan?.rawDecisionNeeded || state.syncBusy) return;
+    const key = plan.id || plan.name || "raw";
+    if (!force && rawPromptedPlan === key) return;
+    rawPromptedPlan = key;
+    askRawDecision(plan);
+}
+
+async function askRawDecision(plan) {
+    const s = state.strings;
+    const choice = await askChoice({
+        kind: "raw",
+        title: fmt(s.rawDecisionTitle, { n: plan.rawDecisionNeeded }),
+        message: s.rawDecisionMessage,
+        confirmLabel: s.rawJpegOnly,
+        altLabel: s.rawJpegAndRaw,
+        cancelLabel: s.rawDecideLater,
+        danger: false,
+    });
+    if (!choice) return;
+    await chooseRawInReview(choice === "confirm" ? "jpeg_only" : "jpeg_and_raw");
 }
 
 /** "We found the folder … with 12 photos…" for one or several edited folders. */
@@ -3633,21 +3770,8 @@ els.reviewGroups.addEventListener("change", (event) => {
     if (!review) return;
     if (target.id === "reviewFavouriteStars") {
         review.favouritesStars = Number(target.value) || null;
-    } else if (target.classList.contains("review-all") && target.value) {
-        for (const id of Object.keys(review.choices[target.dataset.group])) {
-            const row = els.reviewGroups.querySelector(
-                `select[data-group="${target.dataset.group}"][data-id="${CSS.escape(id)}"]`,
-            );
-            // "Trash with its RAW" only applies to rows that have a RAW.
-            const allowed = !row || Array.from(row.options).some((option) => option.value === target.value);
-            if (allowed) review.choices[target.dataset.group][id] = target.value;
-        }
-    } else if (target.dataset.group && target.dataset.id) {
-        review.choices[target.dataset.group][target.dataset.id] = target.value;
-    } else {
-        return;
+        renderReview();
     }
-    renderReview();
 });
 els.reviewGroups.addEventListener("input", (event) => {
     if (event.target.id === "massDeleteConfirm" && state.review) {
@@ -3656,14 +3780,65 @@ els.reviewGroups.addEventListener("input", (event) => {
     }
 });
 els.reviewGroups.addEventListener("click", (event) => {
+    const review = state.review;
+    if (!review) return;
+    const toggle = event.target.closest("button.review-rows-toggle");
+    if (toggle) {
+        const key = toggle.dataset.toggle;
+        review.open[key] = !review.open[key];
+        renderReview();
+        // Keep the keyboard on the same group after the redraw.
+        els.reviewGroups
+            .querySelector(`button.review-rows-toggle[data-toggle="${CSS.escape(key)}"]`)
+            ?.focus({ preventScroll: true });
+        return;
+    }
+    const choice = event.target.closest("button.review-choice");
+    if (choice) {
+        const group = choice.dataset.group;
+        const value = choice.dataset.choice;
+        const id = choice.dataset.id || "";
+        if (id) {
+            review.choices[group][id] = value;
+        } else {
+            // "Set all" skips rows that do not offer this choice, like
+            // "Trash with its RAW" on a photo without a RAW.
+            for (const rowId of Object.keys(review.choices[group] || {})) {
+                const allowed = els.reviewGroups.querySelector(
+                    `button.review-choice[data-group="${CSS.escape(group)}"]` +
+                        `[data-id="${CSS.escape(rowId)}"][data-choice="${CSS.escape(value)}"]`,
+                );
+                if (allowed) review.choices[group][rowId] = value;
+            }
+        }
+        renderReview();
+        // Keep the keyboard on the button that was just pressed.
+        els.reviewGroups
+            .querySelector(
+                `button.review-choice[data-group="${CSS.escape(group)}"]` +
+                    `[data-choice="${CSS.escape(value)}"]` +
+                    (id ? `[data-id="${CSS.escape(id)}"]` : ".review-all"),
+            )
+            ?.focus({ preventScroll: true });
+        return;
+    }
     const expand = event.target.closest("[data-expand]");
-    if (expand && state.review) {
-        state.review.expanded[expand.dataset.expand] = true;
+    if (expand) {
+        review.expanded[expand.dataset.expand] = true;
         renderReview();
         return;
     }
-    const raw = event.target.closest("[data-raw-mode]");
-    if (raw) chooseRawInReview(raw.dataset.rawMode);
+    if (event.target.closest("[data-raw-choose]")) offerRawDecision(review.plan, true);
+});
+els.btnReviewToggleAll.addEventListener("click", () => {
+    const s = state.strings;
+    const review = state.review;
+    if (!s || !review) return;
+    const groups = reviewGroups(review, s).filter((group) => group.items.length > 0);
+    const allOpen = groups.length > 0 && groups.every((group) => review.open[group.key]);
+    for (const group of groups) review.open[group.key] = !allOpen;
+    renderReview();
+    els.btnReviewToggleAll.focus({ preventScroll: true });
 });
 els.btnIdleSync.addEventListener("click", () => {
     const gallery = currentGallery();
